@@ -1,0 +1,17 @@
+# Replace every example coordinate after creating the official competition map.
+# A goal should be a collision-free approach pose, not the center of a table.
+frame_id: map
+regions:
+  start:
+    position: [0.0, 0.0, 0.0]
+    orientation: [0.0, 0.0, 0.0, 1.0]
+    verified: false
+  living_room_scan:
+    position: [1.0, 0.0, 0.0]
+    orientation: [0.0, 0.0, 0.0, 1.0]
+    verified: false
+  dining_table_approach:
+    position: [2.0, 0.0, 0.0]
+    orientation: [0.0, 0.0, 0.0, 1.0]
+    verified: false
+

@@ -1,0 +1,12 @@
+string room_name
+string[] target_classes
+builtin_interfaces/Duration maximum_duration
+---
+bool success
+string message
+vector_rosbot_interfaces/ObjectCount[] counts
+vector_rosbot_interfaces/DetectedObject[] objects
+---
+string phase
+float32 progress
+

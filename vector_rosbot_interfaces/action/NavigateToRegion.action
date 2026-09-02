@@ -1,0 +1,9 @@
+string region_name
+---
+bool success
+uint16 error_code
+string message
+---
+string phase
+geometry_msgs/PoseStamped current_pose
+

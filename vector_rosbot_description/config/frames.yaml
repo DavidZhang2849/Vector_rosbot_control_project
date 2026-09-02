@@ -1,0 +1,17 @@
+# Documentation and calibration checklist; not consumed automatically.
+frames:
+  world_localization: [map, odom, base_link]
+  manipulator:
+    mount_parent: cover_link
+    planning_frame: base_link
+    end_effector: end_effector_link
+  camera:
+    body: camera_mount_link
+    color_optical: camera_color_optical_frame
+
+todo_before_visual_grasping:
+  - Verify exact frame names with view_frames.
+  - Measure camera translation and rotation instead of keeping example values.
+  - Verify camera intrinsics and RGB-depth alignment.
+  - Verify arm mounting transform, TCP, joint zero offsets, and gripper width.
+

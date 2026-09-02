@@ -1,0 +1,1 @@
+"""Autonomous competition orchestration."""

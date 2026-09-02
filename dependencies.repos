@@ -1,0 +1,31 @@
+# Import from the workspace root with:
+#   vcs import src < src/vector_rosbot_control_project/dependencies.repos
+#
+# Vendor repositories stay outside this project repository.  Pinning versions
+# here makes another team member's workspace reproducible.
+repositories:
+  rosbot_ros:
+    type: git
+    url: https://github.com/husarion/rosbot_ros.git
+    version: humble
+  open_manipulator_x:
+    type: git
+    url: https://github.com/husarion/open_manipulator_x.git
+    version: humble
+  dynamixel_hardware_interface:
+    type: git
+    url: https://github.com/ROBOTIS-GIT/dynamixel_hardware_interface.git
+    version: dac08f7c8deeb7548e9e3b53263ae0b3b170c942
+  husarion_components_description:
+    type: git
+    url: https://github.com/husarion/husarion_components_description.git
+    version: a28a41ba059e689420a3e9d8552435781ebe286b
+  husarion_controllers:
+    type: git
+    url: https://github.com/husarion/husarion_controllers.git
+    version: 59551e0a5dd2d9933caa13cf0b0990a7a10dbd6f
+  husarion_gz_worlds:
+    type: git
+    url: https://github.com/husarion/husarion_gz_worlds.git
+    version: 0d61d49485d72ab717c557c1f7fc5baa45592c75
+

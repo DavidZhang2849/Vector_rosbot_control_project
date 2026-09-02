@@ -1,0 +1,31 @@
+<?xml version="1.0"?>
+<robot xmlns:xacro="http://www.ros.org/wiki/xacro">
+  <!--
+    Example overlay for team-owned fixed transforms.
+
+    This macro is intentionally NOT included by the default bringup because the
+    competition camera model and measured mounting transform are not known yet.
+    Include it once, from the final top-level robot Xacro, after calibration.
+  -->
+  <xacro:macro name="vector_sensor_frames"
+               params="parent_link:=base_link
+                       prefix:=''
+                       camera_xyz:='0.0 0.0 0.2'
+                       camera_rpy:='0.0 0.0 0.0'">
+    <link name="${prefix}camera_mount_link"/>
+    <joint name="${prefix}camera_mount_joint" type="fixed">
+      <parent link="${parent_link}"/>
+      <child link="${prefix}camera_mount_link"/>
+      <origin xyz="${camera_xyz}" rpy="${camera_rpy}"/>
+    </joint>
+
+    <link name="${prefix}camera_color_optical_frame"/>
+    <joint name="${prefix}camera_color_optical_joint" type="fixed">
+      <parent link="${prefix}camera_mount_link"/>
+      <child link="${prefix}camera_color_optical_frame"/>
+      <!-- REP-103 optical convention: z forward, x right, y down. -->
+      <origin xyz="0 0 0" rpy="-1.57079632679 0 -1.57079632679"/>
+    </joint>
+  </xacro:macro>
+</robot>
+

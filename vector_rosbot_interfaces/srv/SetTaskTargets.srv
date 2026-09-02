@@ -1,0 +1,6 @@
+# Exactly three English class names are expected by the current competition.
+string[] target_classes
+---
+bool accepted
+string message
+

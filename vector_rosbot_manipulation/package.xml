@@ -1,0 +1,19 @@
+<?xml version="1.0"?>
+<package format="3">
+  <name>vector_rosbot_manipulation</name>
+  <version>0.1.0</version>
+  <description>Safe arm examples and a mock pick-place action for ROSbot.</description>
+  <maintainer email="vector-team@example.com">Vector Team</maintainer>
+  <license>TODO</license>
+
+  <exec_depend>control_msgs</exec_depend>
+  <exec_depend>launch</exec_depend>
+  <exec_depend>launch_ros</exec_depend>
+  <exec_depend>rclpy</exec_depend>
+  <exec_depend>trajectory_msgs</exec_depend>
+  <exec_depend>vector_rosbot_interfaces</exec_depend>
+
+  <export>
+    <build_type>ament_python</build_type>
+  </export>
+</package>

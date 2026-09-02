@@ -1,0 +1,10 @@
+competition_manager:
+  ros__parameters:
+    # dry_run only changes state and logs; it never commands Nav2 or MoveIt.
+    dry_run: true
+    auto_start: false
+    # Finish after the 70-point basic stage until grasping is reliable.
+    run_manipulation_stage: false
+    target_classes: [""]
+    mock_stage_duration: 1.0
+    deadline_seconds: 480.0

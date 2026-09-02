@@ -1,0 +1,33 @@
+# ROS 2 / colcon build products (normally generated beside src/)
+build/
+install/
+log/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Editors and operating systems
+.vscode/
+.idea/
+*~
+.DS_Store
+
+# Runtime data: keep small examples, not recordings or trained models
+*.bag
+*.db3
+*.mcap
+*.onnx
+*.pt
+*.pth
+*.engine
+datasets/
+weights/
+
+# Secrets and machine-specific settings
+.env
+*.local.yaml

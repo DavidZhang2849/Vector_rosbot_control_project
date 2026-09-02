@@ -1,0 +1,24 @@
+# Deterministic data for testing interfaces; these are not competition truths.
+frame_id: map
+objects:
+  - tracking_id: cola_01
+    class_name: cola
+    confidence: 0.96
+    position: [1.20, 0.45, 0.78]
+    size: [0.06, 0.06, 0.16]
+  - tracking_id: cola_02
+    class_name: cola
+    confidence: 0.93
+    position: [1.45, 0.45, 0.78]
+    size: [0.06, 0.06, 0.16]
+  - tracking_id: bowl_01
+    class_name: bowl
+    confidence: 0.91
+    position: [1.70, 0.42, 0.75]
+    size: [0.15, 0.15, 0.07]
+  - tracking_id: windex_01
+    class_name: windex_bottle
+    confidence: 0.89
+    position: [1.95, 0.40, 0.82]
+    size: [0.08, 0.08, 0.24]
+
