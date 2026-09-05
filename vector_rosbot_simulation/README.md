@@ -6,5 +6,24 @@
 ros2 launch vector_rosbot_simulation rosbot_simulation.launch.py
 ```
 
-取得组委会 ROS 2 world 后，用 `gz_world:=...` 替换默认示例世界。不要修改厂商 launch 来写死团队路径。
+该入口使用 ROSbot XL 的 `manipulation` 配置，其中已挂载 `LDR06`
+（RPLIDAR S3）。RViz 默认订阅 `/scan` 并以红色点显示 360° 扫描结果；
+不需要 RViz 时可传入 `rviz:=false`。
 
+Gazebo 会在右侧加载 `Laser scan` 面板。由于 ROSbot 是启动后动态生成的，
+Gazebo Fortress 的该面板不会自动刷新传感器列表：机器人出现后，在面板中
+点击圆形刷新按钮，选择 `/scan`，保持 `Display Lidar Visual` 勾选即可显示
+命中点；勾选 `Show Non-Hitting Rays` 可以同时显示未命中的量程射线。
+
+可在另一个终端确认雷达是否正常：
+
+```bash
+ros2 topic hz /scan
+ros2 topic echo /scan --once
+```
+
+如果 RViz 没有红色扫描点，依次确认 `Fixed Frame` 为 `base_link`、
+LaserScan 的 Topic 为 `/scan`、Reliability Policy 为 `Best Effort`。
+
+取得组委会 ROS 2 world 后，用 `gz_world:=/绝对路径/比赛世界.sdf`
+替换默认示例世界。不要修改厂商 launch 来写死团队路径。
