@@ -1,10 +1,31 @@
 # vector_rosbot_simulation
 
-这是团队稳定入口，内部复用厂商 `rosbot_gazebo`，默认启动 ROSbot XL 的 `manipulation` 配置和 OpenMANIPULATOR-X。
+这是团队稳定入口，内部复用厂商 `rosbot_gazebo`，默认在 WPR `example.world` 中启动 ROSbot XL 的 `manipulation` 配置和 OpenMANIPULATOR-X。
+
+加载 ROS 2 和当前工作空间环境后即可启动，无需运行 `run.sh`：
 
 ```bash
+source /opt/ros/humble/setup.bash
+source /home/steno/husarion_rosbot_ws/install/setup.bash
 ros2 launch vector_rosbot_simulation rosbot_simulation.launch.py
 ```
+
+也可在加载上述环境后直接运行 Python 文件（使用默认配置）：
+
+```bash
+python3 /home/steno/husarion_rosbot_ws/src/vector_rosbot_control_project/vector_rosbot_simulation/launch/rosbot_simulation.launch.py
+```
+
+默认世界的明确路径为：
+
+```text
+/home/steno/wpr_ros2_ws/install/wpr_simulation_ros2/share/wpr_simulation_ros2/worlds/example.world
+```
+
+启动文件会将同一包下的 `models` 目录加入 `IGN_GAZEBO_RESOURCE_PATH`
+和 `GZ_SIM_RESOURCE_PATH`，保留已有搜索路径，因此无需手动导出变量或单独
+加载 WPR 工作空间环境。该路径对应本机安装位置；换机器时需调整启动文件中
+的 `WPR_SIMULATION_SHARE`。需要覆盖启动参数时使用 `ros2 launch`。
 
 该入口使用 ROSbot XL 的 `manipulation` 配置，其中已挂载 `LDR06`
 （RPLIDAR S3）。RViz 默认订阅 `/scan` 并以红色点显示 360° 扫描结果；

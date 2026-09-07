@@ -77,7 +77,7 @@ ros2 topic echo /vector/competition/status
 ros2 launch vector_rosbot_simulation rosbot_simulation.launch.py
 ```
 
-默认使用厂商示例世界。比赛群文件中的正式/预发世界不提交到 Git；取得后按 [vector_rosbot_simulation/worlds/README.md](vector_rosbot_simulation/worlds/README.md) 配置。
+默认使用本机 WPR `example.world`，世界及模型路径已配置在启动文件中，无需运行 `run.sh`，详见 [仿真启动说明](vector_rosbot_simulation/README.md)。比赛群文件中的正式/预发世界不提交到 Git；取得后按 [vector_rosbot_simulation/worlds/README.md](vector_rosbot_simulation/worlds/README.md) 配置。
 
 ## 建议的开发顺序
 

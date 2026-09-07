@@ -1,7 +1,8 @@
-"""Start the vendor ROSbot XL simulation through one stable team entry point."""
+"""Start the vendor ROSbot XL simulation in the WPR example world."""
 
-from launch import LaunchDescription
+from launch import LaunchDescription, LaunchService
 from launch.actions import (
+    AppendEnvironmentVariable,
     DeclareLaunchArgument,
     IncludeLaunchDescription,
     OpaqueFunction,
@@ -11,6 +12,13 @@ from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
 from launch_ros.actions import Node
 from launch_ros.substitutions import FindPackageShare
 from nav2_common.launch import ReplaceString
+
+
+# Resolved from `ros2 pkg prefix --share wpr_simulation_ros2` in run.sh.
+# An explicit path also works without sourcing the WPR workspace overlay.
+WPR_SIMULATION_SHARE = (
+    "/home/steno/wpr_ros2_ws/install/wpr_simulation_ros2/share/wpr_simulation_ros2"
+)
 
 
 LIDAR_GUI_PLUGIN = """
@@ -76,6 +84,18 @@ def generate_launch_description() -> LaunchDescription:
 
     return LaunchDescription(
         [
+            # Resolve model:// resources in example.world while preserving
+            # the resource paths supplied by the ROSbot workspace.
+            AppendEnvironmentVariable(
+                "IGN_GAZEBO_RESOURCE_PATH",
+                value=WPR_SIMULATION_SHARE + "/models",
+                prepend=True,
+            ),
+            AppendEnvironmentVariable(
+                "GZ_SIM_RESOURCE_PATH",
+                value=WPR_SIMULATION_SHARE + "/models",
+                prepend=True,
+            ),
             DeclareLaunchArgument(
                 "rviz",
                 default_value="true",
@@ -92,15 +112,15 @@ def generate_launch_description() -> LaunchDescription:
             ),
             DeclareLaunchArgument(
                 "gz_world",
-                default_value=PathJoinSubstitution(
-                    [
-                        FindPackageShare("husarion_gz_worlds"),
-                        "worlds",
-                        "husarion_world.sdf",
-                    ]
-                ),
-                description="Absolute path to the SDF world.",
+                default_value=WPR_SIMULATION_SHARE + "/worlds/example.world",
+                description="Absolute path to the SDF world; defaults to the WPR example world.",
             ),
             OpaqueFunction(function=launch_setup),
         ]
     )
+
+
+if __name__ == "__main__":
+    launch_service = LaunchService()
+    launch_service.include_launch_description(generate_launch_description())
+    raise SystemExit(launch_service.run())
