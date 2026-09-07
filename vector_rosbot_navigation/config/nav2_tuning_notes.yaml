@@ -1,17 +1,16 @@
 # This is a planning checklist, NOT a complete Nav2 parameter file.
-# Copy the Humble nav2_bringup default file into this package before tuning.
+# The runnable baseline is config/nav2_params.yaml; tune that file after tests.
 competition_tuning:
   global_frame: map
   robot_base_frame: base_link
-  odom_topic: /odom
+  odom_topic: /odometry/filtered
   scan_topic: /scan
-  cmd_vel_output_should_be_remapped_to: /vector/cmd_vel_raw
+  cmd_vel_output_remapped_to: /vector/cmd_vel_raw
   goals:
     collision_count: 0
     tolerate_two_new_small_obstacles: true
   todo:
     - Measure the full footprint with the arm stowed.
-    - Configure obstacle and inflation layers from the real scan topic.
+    - Validate the enabled scan obstacle and inflation layers in simulation.
     - Tune minimum doorway clearance before optimizing speed.
     - Test recovery behaviors with finite retry limits.
-

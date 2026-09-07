@@ -2,7 +2,7 @@
 
 这是 Vector 队用于 2026 东南大学 RoboCup@Home 校赛的 ROS 2 中央仓库。它只保存团队自研的上层代码；ROSbot、OpenMANIPULATOR-X、Gazebo 等厂商代码通过 `dependencies.repos` 管理，不复制进本仓库。
 
-当前版本是一个教学型脚手架：接口、配置、launch 和少量安全的示例节点已经放好，但导航、识别和真实抓取算法仍需要团队逐步完成。所有可能产生运动的演示默认关闭。
+当前版本以教学型脚手架为基础：接口、配置、launch 和少量安全的示例节点已经放好，基础 Nav2 导航已接入，识别和真实抓取算法仍需要团队逐步完成。导航等待手动目标，运动演示默认关闭。
 
 ## 技术栈选择
 
@@ -22,7 +22,7 @@
 | `vector_rosbot_interfaces` | 团队统一的 msg/srv/action | 可构建的接口定义 |
 | `vector_rosbot_base_control` | `cmd_vel` 限速、超时停车、安全运动示例 | 可运行 |
 | `vector_rosbot_mapping` | SLAM 入口、地图和命名区域 | 初始配置与区域服务 |
-| `vector_rosbot_navigation` | 房间名到 Nav2 目标、导航入口 | 可运行的目标客户端 |
+| `vector_rosbot_navigation` | RViz 点选目标、AMCL 定位、costmap 避障、房间名目标 | 基础 Nav2 导航已配置，见[使用说明](vector_rosbot_navigation/README.md) |
 | `vector_rosbot_perception` | 相机入口、假检测、去重计数、RViz Marker | 可运行的联调骨架 |
 | `vector_rosbot_manipulation` | 机械臂轨迹示例、抓放 action | 安全示例与 mock server |
 | `vector_rosbot_task_manager` | 8 分钟比赛流程状态机 | dry-run 骨架 |

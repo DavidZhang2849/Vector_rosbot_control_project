@@ -98,7 +98,7 @@ def generate_launch_description() -> LaunchDescription:
             ),
             DeclareLaunchArgument(
                 "rviz",
-                default_value="true",
+                default_value="False",
                 choices=["true", "false", "True", "False"],
                 description="Start RViz with the /scan laser visualization enabled.",
             ),

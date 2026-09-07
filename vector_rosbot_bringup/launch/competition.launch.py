@@ -85,6 +85,8 @@ def generate_launch_description() -> LaunchDescription:
                     "start_nav2": start_nav2,
                     "use_sim_time": use_sim_time,
                     "map": map_file,
+                    "start_velocity_limiter": "false",
+                    "rviz": "false",
                 },
             ),
             Node(
