@@ -1,0 +1,25 @@
+<?xml version="1.0"?>
+<package format="3">
+  <name>vector_rosbot_bringup</name>
+  <version>0.1.0</version>
+  <description>Single launch entry points for the Vector ROSbot project.</description>
+  <maintainer email="vector-team@example.com">Vector Team</maintainer>
+  <license>TODO</license>
+
+  <buildtool_depend>ament_cmake</buildtool_depend>
+  <exec_depend>launch</exec_depend>
+  <exec_depend>launch_ros</exec_depend>
+  <exec_depend>vector_rosbot_base_control</exec_depend>
+  <exec_depend>vector_rosbot_diagnostics</exec_depend>
+  <exec_depend>vector_rosbot_description</exec_depend>
+  <exec_depend>vector_rosbot_manipulation</exec_depend>
+  <exec_depend>vector_rosbot_mapping</exec_depend>
+  <exec_depend>vector_rosbot_navigation</exec_depend>
+  <exec_depend>vector_rosbot_perception</exec_depend>
+  <exec_depend>vector_rosbot_simulation</exec_depend>
+  <exec_depend>vector_rosbot_task_manager</exec_depend>
+
+  <export>
+    <build_type>ament_cmake</build_type>
+  </export>
+</package>

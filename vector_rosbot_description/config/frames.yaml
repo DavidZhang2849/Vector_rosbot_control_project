@@ -1,0 +1,21 @@
+# Documentation and calibration checklist; not consumed automatically.
+frames:
+  world_localization: [map, odom, base_link]
+  manipulator:
+    mount_parent: cover_link
+    planning_frame: base_link
+    end_effector: end_effector_link
+  camera:
+    mount: overhead_camera_mount_link
+    body: overhead_camera_link
+    color_optical: overhead_camera_color_optical_frame
+    depth_optical: overhead_camera_depth_optical_frame
+    mounting_height_m: 1.50
+    highest_tabletop_m: 0.78
+    viewing_direction: downward
+
+todo_before_visual_grasping:
+  - Verify exact frame names with view_frames.
+  - Measure the manufactured mast and camera transform; update the URDF values.
+  - Verify camera intrinsics and RGB-depth alignment.
+  - Verify arm mounting transform, TCP, joint zero offsets, and gripper width.

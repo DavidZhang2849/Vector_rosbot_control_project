@@ -1,0 +1,22 @@
+image_observer:
+  ros__parameters:
+    image_topic: /camera/color/image_raw
+
+object_counter:
+  ros__parameters:
+    input_topic: /vector/perception/detections_3d
+    counts_topic: /vector/perception/counts
+    markers_topic: /vector/perception/markers
+    map_frame: map
+    # Keep one empty item so ROS 2 infers string[]; the node filters it out.
+    target_classes: [""]
+    minimum_confidence: 0.60
+    # Tune against localization noise and minimum spacing between real objects.
+    deduplication_distance: 0.08
+
+mock_detector:
+  ros__parameters:
+    enabled: false
+    detections_file: ""
+    output_topic: /vector/perception/detections_3d
+    publish_period: 0.0

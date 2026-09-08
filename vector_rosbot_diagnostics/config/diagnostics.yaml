@@ -1,0 +1,12 @@
+readiness_checker:
+  ros__parameters:
+    required_topics:
+      - /tf
+      - /odom
+      - /scan
+      - /camera/color/image_raw
+    required_transforms:
+      - map->base_link
+      - base_link->end_effector_link
+    check_period: 5.0
+

@@ -1,0 +1,8 @@
+named_navigation_client:
+  ros__parameters:
+    regions_file: ""
+    request_topic: /vector/navigation/request_region
+    navigate_action: /navigate_to_pose
+    # False prevents the example coordinates from moving a robot.
+    allow_unverified_regions: false
+

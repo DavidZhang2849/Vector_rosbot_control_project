@@ -1,0 +1,13 @@
+# target_pose and place_pose must have valid frame_id and timestamp fields.
+string tracking_id
+string class_name
+geometry_msgs/PoseStamped target_pose
+geometry_msgs/PoseStamped place_pose
+---
+bool success
+uint16 error_code
+string message
+---
+string phase
+float32 progress
+

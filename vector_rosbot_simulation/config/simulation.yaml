@@ -1,0 +1,15 @@
+# Values to verify whenever the organizer publishes a new world.
+simulation:
+  use_sim_time: true
+  robot_model: rosbot_xl
+  configuration: manipulation
+  spawn_pose:
+    x: 0.0
+    y: 0.0
+    z: 0.0
+    yaw: 0.0
+  todo:
+    - Replace the vendor example world with the organizer-provided world.
+    - Confirm bridge topics for RGB, depth, CameraInfo, LaserScan, IMU, and clock.
+    - Keep object coordinates random; never hard-code them in solution nodes.
+

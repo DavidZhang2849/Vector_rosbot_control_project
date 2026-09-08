@@ -1,0 +1,49 @@
+# ROS 2 / colcon generated output
+build/
+install/
+log/
+.colcon/
+
+# Python bytecode, packaging, and test artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+*.egg-info/
+dist/
+
+# CMake generated files
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+CTestTestfile.cmake
+
+# Local virtual environments and environment overrides
+.venv/
+venv/
+env/
+.env
+.env.*
+!.env.example
+
+# Editor and local agent state
+.vscode/
+.idea/
+.agents/
+.codex/
+*.swp
+*.swo
+*~
+
+# Runtime output and ROS bags
+*.log
+rosbag2_*/
+
+# OS metadata
+.DS_Store
+Thumbs.db

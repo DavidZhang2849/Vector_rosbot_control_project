@@ -1,0 +1,21 @@
+# One place to record the team's public API. Individual nodes still own their
+# parameters; this file is documentation for integration and rosbag selection.
+topics:
+  base_raw_command: /vector/cmd_vel_raw
+  base_command: /cmd_vel
+  requested_region: /vector/navigation/request_region
+  detections_3d: /vector/perception/detections_3d
+  counts: /vector/perception/counts
+  markers: /vector/perception/markers
+  status: /vector/competition/status
+
+services:
+  set_targets: /vector/competition/set_targets
+  start: /vector/competition/start
+  reset: /vector/competition/reset
+  diagnostics: /vector/diagnostics/check_now
+
+actions:
+  nav2: /navigate_to_pose
+  pick_place: /vector/manipulation/pick_place
+
