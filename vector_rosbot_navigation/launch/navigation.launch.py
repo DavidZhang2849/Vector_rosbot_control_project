@@ -76,7 +76,7 @@ def generate_launch_description() -> LaunchDescription:
             DeclareLaunchArgument(
                 "map",
                 default_value=PathJoinSubstitution(
-                    [FindPackageShare("vector_rosbot_mapping"), "maps", "example_map.yaml"]
+                    [FindPackageShare("vector_rosbot_mapping"), "maps", "wpr_fresh_map.yaml"]
                 ),
                 description="Saved map YAML matching the current world.",
             ),
