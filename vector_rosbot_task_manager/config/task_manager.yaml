@@ -1,10 +1,13 @@
 competition_manager:
   ros__parameters:
     # dry_run only changes state and logs; it never commands Nav2 or MoveIt.
-    dry_run: true
-    auto_start: false
+    # Set dry_run:=true / start_nav2:=false to run only the simulation.
+    dry_run: false
+    auto_start: true
     # Finish after the 70-point basic stage until grasping is reliable.
     run_manipulation_stage: false
-    target_classes: [""]
+    # Placeholder classes so auto_start can kick off the nav sequence without
+    # a manual SetTaskTargets call.  Replace with the real referee targets.
+    target_classes: ["apple", "bowl", "coke_can"]
     mock_stage_duration: 1.0
     deadline_seconds: 480.0
