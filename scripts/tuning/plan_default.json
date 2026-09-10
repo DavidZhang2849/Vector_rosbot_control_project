@@ -1,0 +1,17 @@
+[
+  {"name":"static_10s","cmd":{},"hold":10.0,"tail":2.0,"idle":1.0,"settle":4.0},
+  {"name":"fwd_005","cmd":{"vx":0.05},"hold":12.0,"tail":3.0,"idle":2.0,"settle":4.0},
+  {"name":"back_005","cmd":{"vx":-0.05},"hold":12.0,"tail":3.0,"idle":2.0,"settle":4.0},
+  {"name":"fwd_010","cmd":{"vx":0.10},"hold":6.0,"tail":3.0,"idle":2.0,"settle":4.0},
+  {"name":"back_010","cmd":{"vx":-0.10},"hold":6.0,"tail":3.0,"idle":2.0,"settle":4.0},
+  {"name":"fwd_020","cmd":{"vx":0.20},"hold":3.0,"tail":3.0,"idle":2.0,"settle":4.0},
+  {"name":"back_020","cmd":{"vx":-0.20},"hold":3.0,"tail":3.0,"idle":2.0,"settle":4.0},
+  {"name":"ccw_010","cmd":{"wz":0.10},"hold":15.708,"tail":3.0,"idle":2.0,"settle":4.0},
+  {"name":"cw_010","cmd":{"wz":-0.10},"hold":15.708,"tail":3.0,"idle":2.0,"settle":4.0},
+  {"name":"ccw_020","cmd":{"wz":0.20},"hold":15.708,"tail":3.0,"idle":2.0,"settle":4.0},
+  {"name":"cw_020","cmd":{"wz":-0.20},"hold":15.708,"tail":3.0,"idle":2.0,"settle":4.0},
+  {"name":"ccw_040","cmd":{"wz":0.40},"hold":15.708,"tail":3.0,"idle":2.0,"settle":4.0},
+  {"name":"cw_040","cmd":{"wz":-0.40},"hold":15.708,"tail":3.0,"idle":2.0,"settle":4.0},
+  {"name":"step_stop","cmd":{"vx":0.10},"hold":3.0,"tail":4.0,"idle":2.0,"settle":4.0},
+  {"name":"timeout_stop","cmd":{"vx":0.10},"hold":3.0,"tail":4.0,"idle":2.0,"settle":4.0,"stop_publishing":true}
+]

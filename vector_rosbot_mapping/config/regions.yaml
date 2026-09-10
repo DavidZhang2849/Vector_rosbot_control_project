@@ -1,22 +1,28 @@
-# 区域坐标：单位为米，frame 为 map。
-# 现在使用 wpr_fresh_map（直接从 WPR example.world 的墙/家具几何生成，
-# 与仿真世界一致、且出生点 (0,0) 就是地图原点）。因此下方坐标即世界坐标。
-# 正式比赛前仍建议在 RViz 里复核一次；需要临时禁用某位姿时把 verified 改 false。
+# 区域坐标：单位为米，frame 为 map，以 maps/example_map.yaml 为准。
+# 正式比赛前仍建议在 RViz 里复核；需要临时禁用某位姿时把 verified 改 false。
 frame_id: map
 regions:
   start:
     position: [0.0, 0.0, 0.0]
     orientation: [0.0, 0.0, 0.0, 1.0]
     verified: true
-  living_room_scan:
-    position: [-1.2, -1.5, 0.0]
-    orientation: [0.0, 0.0, 1.0, 0.0]
+  living_room_scantable_1:
+    position: [-3.177015542984009, -0.9477481245994568, 0.0]
+    orientation: [0.0, 0.0, -0.07332002213415595, 0.9973084649967867]
+    verified: true
+  living_room_scantable_2:
+    position: [-2.259610891342163, 0.9192617535591125, 0.0]
+    orientation: [0.0, 0.0, -0.7024454845171237, 0.711739244802685]
+    verified: true
+  living_room_scantable_3:
+    position: [-1.0649206638336182, 1.1182092428207397, 0.0]
+    orientation: [0.0, 0.0, 0.7081183374343332, 0.7060937757757364]
+    verified: true
+  living_room_scantable_4:
+    position: [0.6759946942329407, -0.6169800758361816, 0.0]
+    orientation: [0.0, 0.0, 0.005074499333639825, 0.9999871246453691]
     verified: true
   dining_table_approach:
-    # Previously [1.2, 1.75]; that point lies on the north edge of a dining
-    # table, so after inflation it became lethal and NavFn could not plan to
-    # it.  (0.9, 1.2) is clear (>=0.35 m from any obstacle), connected to the
-    # spawn/living room, and faces +x toward the dining table cluster.
-    position: [0.9, 1.2, 0.0]
-    orientation: [0.0, 0.0, 0.0, 1.0]
+    position: [3.697765350341797, 4.630402088165283, 0.0]
+    orientation: [0.0, 0.0, -0.7009396165372681, 0.7132206208240109]
     verified: true

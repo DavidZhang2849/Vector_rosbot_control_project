@@ -24,6 +24,8 @@
   <exec_depend>vector_rosbot_mapping</exec_depend>
   <exec_depend>vector_rosbot_base_control</exec_depend>
 
+  <test_depend>python3-pytest</test_depend>
+
   <export>
     <build_type>ament_python</build_type>
   </export>

@@ -1,0 +1,9 @@
+[
+  {"name":"bigturn_static","cmd":{},"hold":2.0,"tail":1.0,"idle":1.0,"settle":3.0},
+  {"name":"bigturn_ccw_720","cmd":{"wz":0.5},"hold":25.13,"tail":1.5,"idle":0.5,"settle":0.5},
+  {"name":"bigturn_cw_720","cmd":{"wz":-0.5},"hold":25.13,"tail":1.5,"idle":0.5,"settle":0.5},
+  {"name":"bigturn_osc_a","cmd":{"wz":0.5},"hold":6.28,"tail":0.5,"idle":0.5,"settle":0.5},
+  {"name":"bigturn_osc_b","cmd":{"wz":-0.5},"hold":6.28,"tail":0.5,"idle":0.5,"settle":0.5},
+  {"name":"bigturn_osc_c","cmd":{"wz":0.5},"hold":6.28,"tail":0.5,"idle":0.5,"settle":0.5},
+  {"name":"bigturn_osc_d","cmd":{"wz":-0.5},"hold":6.28,"tail":0.5,"idle":0.5,"settle":0.5}
+]

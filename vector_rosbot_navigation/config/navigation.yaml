@@ -6,3 +6,15 @@ named_navigation_client:
     # False prevents the example coordinates from moving a robot.
     allow_unverified_regions: false
 
+sequential_waypoint_navigator:
+  ros__parameters:
+    regions_file: ""
+    navigate_action: /navigate_to_pose
+    status_topic: /vector/navigation/sequence_status
+    wait_seconds: 5.0
+    route:
+      - living_room_scantable_1
+      - living_room_scantable_2
+      - living_room_scantable_3
+      - living_room_scantable_4
+      - dining_table_approach

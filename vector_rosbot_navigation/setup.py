@@ -24,6 +24,8 @@ setup(
         "console_scripts": [
             "named_navigation_client = "
             "vector_rosbot_navigation.named_navigation_client:main",
+            "sequential_waypoint_navigator = "
+            "vector_rosbot_navigation.sequential_waypoint_navigator:main",
         ],
     },
 )

@@ -1,0 +1,16 @@
+[
+  {"name":"sweep_vx_003","cmd":{"vx":0.03},"hold":20.0,"tail":2.5,"idle":1.0,"settle":2.0},
+  {"name":"sweep_vx_004","cmd":{"vx":0.04},"hold":15.0,"tail":2.5,"idle":1.0,"settle":2.0},
+  {"name":"sweep_vx_006","cmd":{"vx":0.06},"hold":10.0,"tail":2.5,"idle":1.0,"settle":2.0},
+  {"name":"sweep_vx_008","cmd":{"vx":0.08},"hold":7.5,"tail":2.5,"idle":1.0,"settle":2.0},
+  {"name":"sweep_vx_015","cmd":{"vx":0.15},"hold":4.0,"tail":2.5,"idle":1.0,"settle":2.0},
+  {"name":"sweep_vx_025","cmd":{"vx":0.25},"hold":2.4,"tail":2.5,"idle":1.0,"settle":2.0},
+  {"name":"sweep_wz_005","cmd":{"wz":0.05},"hold":10.0,"tail":2.5,"idle":1.0,"settle":2.0},
+  {"name":"sweep_wz_008","cmd":{"wz":0.08},"hold":10.0,"tail":2.5,"idle":1.0,"settle":2.0},
+  {"name":"sweep_wz_012","cmd":{"wz":0.12},"hold":10.0,"tail":2.5,"idle":1.0,"settle":2.0},
+  {"name":"sweep_wz_016","cmd":{"wz":0.16},"hold":10.0,"tail":2.5,"idle":1.0,"settle":2.0},
+  {"name":"sweep_wz_025","cmd":{"wz":0.25},"hold":10.0,"tail":2.5,"idle":1.0,"settle":2.0},
+  {"name":"sweep_wz_035","cmd":{"wz":0.35},"hold":10.0,"tail":2.5,"idle":1.0,"settle":2.0},
+  {"name":"sweep_wz_050","cmd":{"wz":0.50},"hold":10.0,"tail":2.5,"idle":1.0,"settle":2.0},
+  {"name":"timeout_stop","cmd":{"vx":0.10},"hold":3.0,"tail":4.0,"idle":2.0,"settle":4.0,"stop_publishing":true}
+]

@@ -72,7 +72,7 @@ def generate_launch_description() -> LaunchDescription:
                     [
                         FindPackageShare("vector_rosbot_mapping"),
                         "maps",
-                        "wpr_fresh_map.yaml",
+                        "example_map.yaml",
                     ]
                 ),
                 description="Saved map YAML matching the current world.",

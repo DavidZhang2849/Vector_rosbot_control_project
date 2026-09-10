@@ -30,13 +30,18 @@ def validate_map(context):
 
 def generate_launch_description() -> LaunchDescription:
     start_nav2 = LaunchConfiguration("start_nav2")
+    start_waypoint_sequence = LaunchConfiguration("start_waypoint_sequence")
     use_sim_time = LaunchConfiguration("use_sim_time")
     map_file = LaunchConfiguration("map")
     navigation_share = FindPackageShare("vector_rosbot_navigation")
     nav2_params = RewrittenYaml(
         source_file=LaunchConfiguration("params_file"),
         root_key="",
-        param_rewrites={"odom_topic": LaunchConfiguration("odom_topic")},
+        param_rewrites={
+            "odom_topic": LaunchConfiguration("odom_topic"),
+            "update_min_a": LaunchConfiguration("amcl_update_min_a"),
+            "update_min_d": LaunchConfiguration("amcl_update_min_d"),
+        },
         convert_types=True,
     )
 
@@ -76,15 +81,28 @@ def generate_launch_description() -> LaunchDescription:
             DeclareLaunchArgument(
                 "map",
                 default_value=PathJoinSubstitution(
-                    [FindPackageShare("vector_rosbot_mapping"), "maps", "wpr_fresh_map.yaml"]
+                    [FindPackageShare("vector_rosbot_mapping"), "maps", "example_map.yaml"]
                 ),
                 description="Saved map YAML matching the current world.",
             ),
             DeclareLaunchArgument("params_file", default_value=default_nav2_params),
             DeclareLaunchArgument(
                 "odom_topic",
-                default_value="/odometry/filtered",
-                description="Odometry published by the vendor robot_localization EKF.",
+                default_value="/odometry/wheels",
+                description=(
+                    "Odometry used by Nav2. The local simulation uses wheel odometry "
+                    "because its vendor IMU output is invalid."
+                ),
+            ),
+            DeclareLaunchArgument(
+                "amcl_update_min_a",
+                default_value="0.005",
+                description="Minimum yaw change in radians before an AMCL scan update.",
+            ),
+            DeclareLaunchArgument(
+                "amcl_update_min_d",
+                default_value="0.005",
+                description="Minimum translation in metres before an AMCL scan update.",
             ),
             DeclareLaunchArgument("rviz", default_value="true"),
             DeclareLaunchArgument(
@@ -99,6 +117,14 @@ def generate_launch_description() -> LaunchDescription:
                 description="Set false when bringup already runs the velocity limiter.",
             ),
             DeclareLaunchArgument("start_named_client", default_value="true"),
+            DeclareLaunchArgument(
+                "start_waypoint_sequence",
+                default_value="false",
+                description=(
+                    "Automatically navigate through start and the five configured "
+                    "waypoints, waiting at least five seconds after each arrival."
+                ),
+            ),
             GroupAction(
                 condition=IfCondition(start_nav2),
                 actions=[
@@ -142,6 +168,21 @@ def generate_launch_description() -> LaunchDescription:
                 package="vector_rosbot_navigation",
                 executable="named_navigation_client",
                 condition=IfCondition(LaunchConfiguration("start_named_client")),
+                parameters=[
+                    client_parameters,
+                    {"regions_file": regions_file},
+                    {
+                        "use_sim_time": ParameterValue(
+                            use_sim_time, value_type=bool
+                        )
+                    },
+                ],
+                output="screen",
+            ),
+            Node(
+                package="vector_rosbot_navigation",
+                executable="sequential_waypoint_navigator",
+                condition=IfCondition(start_waypoint_sequence),
                 parameters=[
                     client_parameters,
                     {"regions_file": regions_file},

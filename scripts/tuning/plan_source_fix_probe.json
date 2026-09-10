@@ -1,0 +1,4 @@
+[
+  {"name":"probe_wz_010","cmd":{"wz":0.10},"hold":10.0,"tail":2.0,"idle":1.0,"settle":3.0},
+  {"name":"probe_vx_010","cmd":{"vx":0.10},"hold":6.0,"tail":2.0,"idle":1.0,"settle":3.0}
+]

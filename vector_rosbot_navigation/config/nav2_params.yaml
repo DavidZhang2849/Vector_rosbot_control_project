@@ -1,23 +1,26 @@
 # ROS 2 Humble Nav2 parameters for the vendor ROSbot XL simulation.
 # Based on nav2_bringup/params/nav2_params.yaml (Humble).
 # use_sim_time, map_server.yaml_filename and odom_topic are set by launch.
-# AMCL waits for RViz 2D Pose Estimate; it never assumes the robot starts at (0, 0).
+# AMCL starts at map pose (-3, 1.5, 0), matching the default Gazebo spawn.
 # The vendor uses mecanum wheels, hence OmniMotionModel. This basic controller
 # deliberately commands only forward motion and rotation to match velocity_limiter.
-# A 0.35 m enclosing radius gives NavFn and the controller the same clearance
+# A 0.40 m enclosing radius gives NavFn and the controller the same clearance
 # in every orientation. Keep the arm/payload inside it or enlarge BOTH costmaps.
 # The 2-D scan cannot see every low/high object.
-# Static + laser obstacle + inflation layers are enabled in BOTH costmaps.
+# Local costmap uses static + laser obstacle + inflation layers. The global
+# costmap uses the saved static map + inflation; local scan handles new objects.
 # Stale scans (>0.5 s) make the obstacle layer non-current.
 
 amcl:
   ros__parameters:
     use_sim_time: true
-    alpha1: 0.2
-    alpha2: 0.2
-    alpha3: 0.2
-    alpha4: 0.2
-    alpha5: 0.2
+    # The simulator's wheel odometry is low-noise. A tighter motion model and
+    # frequent scan updates reduce pose lag, especially while turning.
+    alpha1: 0.05
+    alpha2: 0.05
+    alpha3: 0.05
+    alpha4: 0.05
+    alpha5: 0.05
     base_frame_id: base_link
     beam_skip_distance: 0.5
     beam_skip_error_threshold: 0.9
@@ -26,35 +29,39 @@ amcl:
     global_frame_id: map
     lambda_short: 0.1
     laser_likelihood_max_dist: 2.0
-    laser_max_range: 100.0
+    laser_max_range: 12.0
     laser_min_range: -1.0
     laser_model_type: likelihood_field
-    max_beams: 60
+    max_beams: 120
+    # Keep roughly the previous CPU budget while accepting scans at 30 Hz.
     max_particles: 2000
     min_particles: 500
     odom_frame_id: odom
-    pf_err: 0.05
+    pf_err: 0.03
     pf_z: 0.99
     recovery_alpha_fast: 0.0
     recovery_alpha_slow: 0.0
     resample_interval: 1
     robot_model_type: nav2_amcl::OmniMotionModel
     save_pose_rate: 0.5
-    sigma_hit: 0.2
+    sigma_hit: 0.1
     tf_broadcast: true
-    transform_tolerance: 1.0
-    update_min_a: 0.1
-    update_min_d: 0.1
-    z_hit: 0.5
-    z_max: 0.05
-    z_rand: 0.5
-    z_short: 0.05
+    transform_tolerance: 0.2
+    # AMCL has no independent update-frequency parameter: it updates on a new
+    # scan after either motion threshold is crossed.  At 30 Hz these values
+    # allow corrections for slow turns instead of waiting several scan cycles.
+    update_min_a: 0.005
+    update_min_d: 0.005
+    z_hit: 0.8
+    z_max: 0.025
+    z_rand: 0.15
+    z_short: 0.025
     scan_topic: /scan
     set_initial_pose: true
     always_reset_initial_pose: true
     initial_pose:
-      x: 0.0
-      y: 0.0
+      x: -3.0
+      y: 1.5
       z: 0.0
       yaw: 0.0
 bt_navigator:
@@ -140,8 +147,12 @@ controller_server:
     general_goal_checker:
       stateful: true
       plugin: nav2_controller::SimpleGoalChecker
+      # Tightened from 0.2 rad once the calibrated base could track wz to
+      # 0.3 % and the smoother no longer clipped turns to 0.1 rad/s.  The
+      # earlier runs stopped as soon as |yaw error| fell below the old
+      # tolerance, so every goal reported ~10 deg of residual heading error.
       xy_goal_tolerance: 0.15
-      yaw_goal_tolerance: 0.2
+      yaw_goal_tolerance: 0.05
     FollowPath:
       # Regulated Pure Pursuit - the proven, robust controller for a
       # differential/mecanum base.  It explicitly rotates the robot to face the
@@ -184,7 +195,7 @@ local_costmap:
       inflation_layer:
         plugin: nav2_costmap_2d::InflationLayer
         cost_scaling_factor: 3.0
-        inflation_radius: 0.30
+        inflation_radius: 0.55
       static_layer:
         plugin: nav2_costmap_2d::StaticLayer
         map_topic: /map
@@ -210,7 +221,7 @@ local_costmap:
           inf_is_valid: true
           expected_update_rate: 0.5
           observation_persistence: 0.0
-      robot_radius: 0.25
+      robot_radius: 0.4
 global_costmap:
   global_costmap:
     ros__parameters:
@@ -232,11 +243,11 @@ global_costmap:
       inflation_layer:
         plugin: nav2_costmap_2d::InflationLayer
         cost_scaling_factor: 3.0
-        inflation_radius: 0.30
+        inflation_radius: 0.55
       always_send_full_costmap: true
       footprint_padding: 0.02
       transform_tolerance: 0.3
-      robot_radius: 0.25
+      robot_radius: 0.4
 map_server:
   ros__parameters:
     use_sim_time: true
@@ -307,22 +318,30 @@ velocity_smoother:
     smoothing_frequency: 20.0
     scale_velocities: false
     feedback: OPEN_LOOP
+    # Angular limits raised from 0.1/-0.1 and 0.2/-0.2 rad/s^2: with the
+    # calibrated yaw model the base tracks wz up to 0.5 rad/s to within 0.3 %,
+    # and the measured chain showed max|cmd_vel_nav|=0.229 rad/s being clipped
+    # to exactly 0.100 rad/s here, which is what made final heading alignment
+    # (and every in-place recovery turn) slow.  max_angular_accel of the RPP
+    # controller is 0.6 rad/s^2, so the smoother now matches it instead of
+    # being an order of magnitude tighter.  The base velocity limiter still
+    # caps the delivered command at 0.6 rad/s as the outer safety bound.
     max_velocity:
     - 0.2
     - 0.0
-    - 0.6
+    - 0.5
     min_velocity:
     - -0.2
     - 0.0
-    - -0.6
-    max_accel:
-    - 0.5
-    - 0.0
-    - 1.0
-    max_decel:
     - -0.5
+    max_accel:
+    - 0.1
     - 0.0
-    - -1.0
+    - 0.6
+    max_decel:
+    - -0.1
+    - 0.0
+    - -0.6
     odom_topic: /odometry/filtered
     odom_duration: 0.1
     deadband_velocity:

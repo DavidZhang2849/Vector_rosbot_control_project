@@ -4,6 +4,13 @@
 
 当前版本以教学型脚手架为基础：接口、配置、launch 和少量安全的示例节点已经放好，基础 Nav2 导航已接入，识别和真实抓取算法仍需要团队逐步完成。导航等待手动目标，运动演示默认关闭。
 
+## 仿真启动与航点导航
+ros2 launch vector_rosbot_simulation rosbot_simulation.launch.py
+
+ros2 launch vector_rosbot_navigation navigation.launch.py
+
+ros2 run vector_rosbot_navigation sequential_waypoint_navigator  --ros-args -p use_sim_time:=true
+
 ## 技术栈选择
 
 - Ubuntu 22.04
