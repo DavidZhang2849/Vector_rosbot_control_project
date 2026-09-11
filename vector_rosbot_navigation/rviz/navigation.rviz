@@ -1,13 +1,15 @@
 Panels:
   - Class: rviz_common/Displays
-    Help Height: 0
+    Help Height: 112
     Name: Displays
     Property Tree Widget:
       Expanded:
         - /Global Options1
         - /LaserScan1
+        - /Camera1
+        - /Camera1/Status1
       Splitter Ratio: 0.5
-    Tree Height: 233
+    Tree Height: 545
   - Class: rviz_common/Views
     Expanded:
       - /Current View1
@@ -134,6 +136,56 @@ Visualization Manager:
           Show Axes: false
           Show Trail: false
           Value: true
+        overhead_camera_bottom_screw_frame:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+        overhead_camera_color_frame:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+        overhead_camera_color_optical_frame:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+        overhead_camera_depth_frame:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+        overhead_camera_depth_optical_frame:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+        overhead_camera_infra1_frame:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+        overhead_camera_infra1_optical_frame:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+        overhead_camera_infra2_frame:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+        overhead_camera_infra2_optical_frame:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+        overhead_camera_link:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+          Value: true
+        overhead_camera_mast_link:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+          Value: true
+        overhead_camera_mount_link:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
         rl_wheel_link:
           Alpha: 1
           Show Axes: false
@@ -278,7 +330,7 @@ Visualization Manager:
       Head Diameter: 0.30000001192092896
       Head Length: 0.20000000298023224
       Length: 0.30000001192092896
-      Line Style: Lines
+      Line Style: Billboards
       Line Width: 0.029999999329447746
       Name: Global Plan
       Offset:
@@ -339,6 +391,32 @@ Visualization Manager:
         Reliability Policy: Reliable
         Value: /local_costmap/published_footprint
       Value: true
+    - Class: rviz_default_plugins/Camera
+      Enabled: true
+      Far Plane Distance: 100
+      Image Rendering: background and overlay
+      Name: Camera
+      Overlay Alpha: 0.5
+      Topic:
+        Depth: 5
+        Durability Policy: Volatile
+        History Policy: Keep Last
+        Reliability Policy: Reliable
+        Value: /overhead_camera/color/image_raw
+      Value: true
+      Visibility:
+        AMCL Particles: false
+        Collision Check Arc: false
+        Global Costmap: false
+        Global Plan: false
+        Grid: true
+        LaserScan: false
+        Local Costmap: false
+        Map: false
+        Robot Footprint: false
+        RobotModel: true
+        Value: true
+      Zoom Factor: 1
   Enabled: true
   Global Options:
     Background Color: 32; 32; 32
@@ -380,23 +458,70 @@ Visualization Manager:
       Invert Z Axis: false
       Name: Current View
       Near Clip Distance: 0.009999999776482582
-      Scale: 77.50697326660156
+      Scale: 108.89171600341797
       Target Frame: map
       Value: TopDownOrtho (rviz_default_plugins)
-      X: 0
-      Y: 0
-    Saved: ~
+      X: 1.8106553554534912
+      Y: 1.9488118886947632
+    Saved:
+      - Angle: -0.07000018656253815
+        Class: rviz_default_plugins/TopDownOrtho
+        Enable Stereo Rendering:
+          Stereo Eye Separation: 0.05999999865889549
+          Stereo Focal Distance: 1
+          Swap Stereo Eyes: false
+          Value: false
+        Invert Z Axis: false
+        Name: TopDownOrtho
+        Near Clip Distance: 0.009999999776482582
+        Scale: 108.89171600341797
+        Target Frame: map
+        Value: TopDownOrtho (rviz_default_plugins)
+        X: 1.8106553554534912
+        Y: 1.9488118886947632
+      - Angle: -0.07000018656253815
+        Class: rviz_default_plugins/TopDownOrtho
+        Enable Stereo Rendering:
+          Stereo Eye Separation: 0.05999999865889549
+          Stereo Focal Distance: 1
+          Swap Stereo Eyes: false
+          Value: false
+        Invert Z Axis: false
+        Name: TopDownOrtho
+        Near Clip Distance: 0.009999999776482582
+        Scale: 108.89171600341797
+        Target Frame: map
+        Value: TopDownOrtho (rviz_default_plugins)
+        X: 1.8106553554534912
+        Y: 1.9488118886947632
+      - Angle: -0.07000018656253815
+        Class: rviz_default_plugins/TopDownOrtho
+        Enable Stereo Rendering:
+          Stereo Eye Separation: 0.05999999865889549
+          Stereo Focal Distance: 1
+          Swap Stereo Eyes: false
+          Value: false
+        Invert Z Axis: false
+        Name: TopDownOrtho
+        Near Clip Distance: 0.009999999776482582
+        Scale: 108.89171600341797
+        Target Frame: map
+        Value: TopDownOrtho (rviz_default_plugins)
+        X: 1.8106553554534912
+        Y: 1.9488118886947632
 Window Geometry:
+  Camera:
+    collapsed: false
   Displays:
     collapsed: false
-  Height: 900
+  Height: 1529
   Hide Left Dock: false
   Hide Right Dock: true
   Navigation 2:
     collapsed: false
-  QMainWindow State: 000000ff00000000fd0000000100000000000001cb0000032afc0200000003fb000000100044006900730070006c006100790073010000003d00000126000000c900fffffffb0000000a005600690065007700730100000169000000bf000000a400fffffffb00000018004e0061007600690067006100740069006f006e00200032010000022e000001390000012600ffffff000003cf0000032a00000004000000040000000800000008fc0000000100000002000000010000000a0054006f006f006c00730100000000ffffffff0000000000000000
+  QMainWindow State: 000000ff00000000fd0000000100000000000002530000059ffc0200000004fb000000100044006900730070006c006100790073010000003d000002ce000000c900fffffffb0000000a005600690065007700730100000311000000a4000000a400fffffffb00000018004e0061007600690067006100740069006f006e0020003200000002d80000020f0000012600fffffffb0000000c00430061006d00650072006101000003bb000002210000002800ffffff000003470000059f00000004000000040000000800000008fc0000000100000002000000010000000a0054006f006f006c00730100000000ffffffff0000000000000000
   Views:
     collapsed: false
   Width: 1440
   X: 70
-  Y: 67
+  Y: 27
