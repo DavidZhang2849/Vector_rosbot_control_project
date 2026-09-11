@@ -11,6 +11,7 @@ competition_tuning:
     tolerate_two_new_small_obstacles: true
   todo:
     - Measure the full footprint with the arm stowed.
-    - Validate the enabled scan obstacle and inflation layers in simulation.
+    - Validate two live inserted 10 cm collision boxes, removal, blocked paths, and scan loss.
+    - Verify the CPU obstacle height band covers the stowed robot and payload.
     - Tune minimum doorway clearance before optimizing speed.
     - Test recovery behaviors with finite retry limits.

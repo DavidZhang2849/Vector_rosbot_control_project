@@ -8,9 +8,9 @@ ROS1 `move_base` 的功能在 Nav2 中由多个节点协作完成：
 |---|---|
 | 接收目标、调度规划/控制/恢复 | `bt_navigator`，提供 `/navigate_to_pose` action |
 | 全局路径规划 | `planner_server` + NavFn |
-| 局部轨迹和速度控制 | `controller_server` + Regulated Pure Pursuit (RPP) |
+| 局部轨迹和速度控制 | `controller_server` + DWB (`dwb_core::DWBLocalPlanner`) |
 | 地图定位 | `map_server` + `amcl`，发布 `map → odom` |
-| 障碍表示和安全距离 | 全局 `costmap` 使用 static + inflation；局部另加 obstacle 层 |
+| 障碍表示和安全距离 | 全局和局部 `costmap` 均使用 static + obstacle + inflation |
 | 恢复与速度处理 | `behavior_server`、`velocity_smoother`、团队 `velocity_limiter` |
 
 参考：[Nav2 Humble BT Navigator](https://github.com/ros-navigation/navigation2/blob/humble/nav2_bt_navigator/README.md)、[Humble bringup](https://github.com/ros-navigation/navigation2/blob/humble/nav2_bringup/launch/bringup_launch.py)。
@@ -41,7 +41,7 @@ ros2 launch vector_rosbot_navigation navigation.launch.py
 1. 确认 Gazebo 正在运行、地图显示在 RViz 中，`Fixed Frame` 为 `map`。
 2. 默认出生点无需手动初始化；若改变了生成位姿，点击 **2D Pose Estimate**，在实际位置拖动指定朝向。确认激光点与地图墙面基本重合。
 3. 等待 **Navigation 2** 面板显示导航就绪。点击 **Nav2 Goal**，在空闲区域按住左键拖动，指定目标位置与最终朝向。
-4. 观察全局路径/局部碰撞预测弧线、costmap 和机器人足迹；机器人将导航过去。需要中止时使用 **Navigation 2** 面板的取消按钮。
+4. 观察全局路径/DWB 局部轨迹、costmap 和机器人足迹；机器人将导航过去。需要中止时使用 **Navigation 2** 面板的取消按钮。
 
 `example_map.yaml` 必须与当前世界匹配；换世界后先建图保存，再传入对应地图：
 
@@ -60,6 +60,7 @@ ros2 launch vector_rosbot_navigation navigation.launch.py \
 | `map` | mapping 包的 `maps/example_map.yaml` | 当前 WPR 世界的唯一基准占据栅格地图 |
 | `params_file` | 本包 `config/nav2_params.yaml` | 完整的 Humble Nav2 参数 |
 | `use_sim_time` | `true` | 仿真时使用 `/clock`，实机设 `false` |
+| `use_sim_obstacles` | 跟随 `use_sim_time` | 仿真同时要求 `/scan_obstacles`；实机默认关闭此仿真数据源 |
 | `odom_topic` | `/odometry/wheels` | 本机仿真的有效轮速里程计；实机改为 `/odometry/filtered` |
 | `amcl_update_min_a` | `0.005` | AMCL 执行一次扫描更新所需的最小转角（rad） |
 | `amcl_update_min_d` | `0.005` | AMCL 执行一次扫描更新所需的最小位移（m） |
@@ -67,12 +68,12 @@ ros2 launch vector_rosbot_navigation navigation.launch.py \
 | `rviz_config` | 本包 `rviz/navigation.rviz` | RViz 配置路径 |
 | `start_velocity_limiter` | `true` | 已由其他入口启动限速节点时设 `false` |
 | `start_named_client` | `true` | 保留原有房间名导航接口，可独立关闭 |
-| `start_waypoint_sequence` | `false` | 显式启用起点加五个目标点的自动顺序导航 |
+| `start_waypoint_sequence` | `false` | 显式启用五个目标点的自动顺序导航 |
 
 仿真要求提供 `/scan`（LaserScan）、`/odometry/wheels`（Odometry）和 `odom → base_link → 激光坐标系` 的 TF。`wheel_odometry_tf` 从轮速里程计发布仿真所需 TF，并隔离全零 IMU 导致的无效厂商 EKF TF。`/robot_description` 用于 RViz 模型显示。AMCL 使用 `base_link` 和麦克纳姆底盘对应的 `OmniMotionModel`；基础导航只使用前进/转向，匹配现有限速器的横向速度上限 0。
 
 AMCL 没有独立的“定位发布频率”参数：每收到一帧新扫描，并且位移超过
-`update_min_d` 或转角超过 `update_min_a` 时才执行滤波更新。本配置配合 30 Hz
+`update_min_d` 或转角超过 `update_min_a` 时才执行滤波更新。本配置配合 60 Hz
 合成雷达将两个阈值设为 `0.005`，使慢速转向也能逐帧修正；扫描使用 Gazebo
 采样时间戳，避免旧扫描和新里程计造成 yaw 偏差。修改这些参数后需要重启导航。
 
@@ -81,16 +82,34 @@ AMCL 没有独立的“定位发布频率”参数：每收到一帧新扫描，
 ```text
 controller_server / behavior_server
   → /cmd_vel_nav → velocity_smoother
+  → /vector/cmd_vel_smoothed → scan_watchdog
   → /vector/cmd_vel_raw → velocity_limiter → /cmd_vel → 底盘
 ```
 
-导航速度上限为 0.20 m/s、0.60 rad/s，速度输入超时为 0.5 s。不要在导航时同时运行 teleop。`competition.launch.py` 已关闭导航包内的重复限速器和 RViz，继续使用比赛入口已有的限速节点。
+导航速度上限为 0.15 m/s、0.50 rad/s；平滑器输入超时为 0.3 s，底盘限速器输入超时为 0.5 s。不要在导航时同时运行 teleop。`competition.launch.py` 已关闭导航包内的重复限速器和 RViz，继续使用比赛入口已有的限速节点。
 
 ## Costmap 与避障边界
 
-`config/nav2_params.yaml` 的全局 costmap 使用静态地图和 0.50 m 膨胀层；局部 costmap 另加 `/scan` 障碍标记/射线清除层。全局规划不穿越未知区域；RPP 沿预测运动轨迹检查碰撞。局部地图为 3 m × 3 m 的滚动窗口，激光超过 0.5 s 未更新时障碍层会变为未就绪状态。
+`config/nav2_params.yaml` 默认启用 DWB，每秒评估 20 次候选速度及未来 2.5 s 的轨迹。`BaseObstacle` 对整条轨迹检查致命/内切膨胀障碍；路径评分允许绕开原路径附近的临时障碍。全局地图也接收实时障碍，NavFn 可随行为树的周期规划更新绕行路径；没有可行轨迹时控制失败并停车/进入恢复。
 
-当前足迹采用 0.40 m 外包圆，另加 0.02 m padding，让 NavFn 规划与局部碰撞检查在各个朝向使用一致范围。要求机械臂和载荷收拢在此范围内；伸出时，必须同步扩大两个 costmap 的 `robot_radius`（或改为实测 `footprint`）。这是基础二维激光避障，低于或高于扫描平面的障碍物仍可能漏检；0.50 m 膨胀半径也不等于任意场景下零碰撞保证。
+| 默认参数 | 数值 | 用途 |
+|---|---|---|
+| 前进 / 转向上限 | 0.15 m/s / 0.50 rad/s | 降低接近障碍时的行驶速度；DWB 不倒车、不横移 |
+| 前进加速 / 制动 | 0.10 / 0.30 m/s² | DWB 与平滑器一致；理想情况下 0.15 m/s 制动需 0.5 s、约 3.75 cm，另需计入传感器和执行延迟 |
+| 局部地图 | 4 × 4 m，2.5 cm 栅格，10 Hz 更新 | 表示小物体并及时更新其位置 |
+| 全局地图 | 5 cm 栅格，5 Hz 更新 | 临时障碍参与全局重规划 |
+| 足迹 / padding | 0.40 m 外包圆 / 0.05 m | 两张地图一致；机械臂、载荷须收拢在此范围内 |
+| 膨胀半径 / 衰减系数 | 0.70 m / 3.0 | 让候选轨迹倾向保持较大间距；膨胀外圈属于软代价 |
+| 前方路径评分范围 | 0.8 m | 先跟随附近绕行段，避免远端目标评分阻止必要的绕行 |
+| 轨迹采样 | 20 × 1 × 40 个速度，0.1 s 时间步长 | 最高速度下相邻预测点间距 1.5 cm |
+| 障碍标记 / 清除范围 | 3.0 / 3.5 m | 检测新物体，清除已移走物体的可见旧位置 |
+| 扫描最大间隔 | 0.2 s | 任一启用的数据源超时即令障碍层不就绪；此参数单位为秒 |
+
+仿真默认使用两种扫描：`/scan` 来自保存地图，供 AMCL 定位和静态障碍观测；`/scan_obstacles` 来自 Gazebo 中的 CPU 碰撞几何扫描，专门处理实时场景变化。后者不依赖 GPU，以 20 Hz、720 条射线投影 `base_link` 上方 0.03–0.60 m 高度带内的碰撞包围盒，因此可以看到低于实体雷达扫描平面的小箱子。新增、移动、删除物体都会更新扫描；`scan_watchdog` 在平滑器之后检查所有必需扫描的采样时间，数据缺失、无有效射线或超过 0.2 s 未更新时输出零速度；DWB 和恢复动作共用此门控。数据恢复后才允许后续指令通过。
+
+这是仿真中的理想化传感器：包围盒会保守放大旋转物体、圆柱和复杂网格，无法表示网格内部空洞；它不是实机雷达的精度模型。障碍必须有 SDF `collision`，只有 `visual` 的模型不能用于验收。默认支持 box、capsule、sphere、cylinder、ellipsoid、polyline、plane、heightmap 和 mesh。无法读取精确边界时会记录模型名称、实体编号和几何类型，使用默认 1 m 的保守立方体继续发布；这可能产生额外绕行，但不会因远处单个模型造成扫描断流和异常停车。检测高度外、射线之间过细、突然出现在制动距离内的物体仍无法保证避让。实机使用 `use_sim_time:=false` 后只订阅真实 `/scan`，低矮障碍需另接深度/点云传感器。
+
+这些参数优先留出余量，可能拒绝狭窄通道。扩展机械臂或更换载荷后先测量完整足迹，再同步调整两张 costmap；不要只缩小 padding 来强行通过门口。参数说明参考 [Humble DWB](https://github.com/ros-navigation/navigation2/tree/humble/nav2_dwb_controller) 和 [Humble ObstacleLayer](https://api.nav2.org/nav2-humble/html/obstacle__layer_8cpp_source.html)。
 
 ## 检查与复现
 
@@ -103,6 +122,7 @@ ros2 lifecycle get /controller_server
 ros2 lifecycle get /bt_navigator
 ros2 action list -t
 ros2 topic hz /scan
+ros2 topic hz /scan_obstacles  # 仿真默认必须存在
 ros2 topic hz /odometry/wheels
 ros2 run tf2_ros tf2_echo map base_link
 ros2 topic info /cmd_vel --verbose
@@ -110,13 +130,20 @@ ros2 topic info /cmd_vel --verbose
 
 `/cmd_vel` 的导航发布者应只有 `velocity_limiter`；如果机器人不动，先检查初始位姿、扫描、里程计、TF 和生命周期状态。地图文件不存在时 launch 会直接给出错误。
 
-最小验收：先在开阔处选取近距离目标并确认到达；再在路径中放置激光能看到的障碍，确认 costmap 出现障碍及膨胀区、机器人绕行或停下；最后验证取消目标能停止运动。可在测试前录制以下话题，输出保存在工作区外，不提交 rosbag：
+最小验收（Gazebo）：
+
+1. 在开阔区域选择目标，确认 DWB 能前进、转弯和完成最终朝向；另测机器人背后的目标。
+2. 行驶中在前方至少 1 m 处新增带 collision 的小箱子（例如 10 × 10 × 10 cm），再加入第二个；确认 `/scan_obstacles` 出现回波、两张 costmap 标记及膨胀，机器人绕行或停车，无接触。
+3. 移动物体，确认旧位置在重新可见后清除；删除物体，确认通道恢复并能重新导航。完全堵住通道时应停车或有限恢复，不能穿过障碍。
+4. 导航期间停止 `gz_obstacle_scan_bridge`，确认扫描门控超时后 `/cmd_vel` 归零（最多另加一个 50 ms 检查周期及通信/执行延迟）；恢复扫描后重新发送目标。再测试取消目标和窄门。
+
+本机 GPU 渲染崩溃时，仿真启动加 `gpu_sensors:=false`，保留 CPU 避障扫描和定位扫描（相机将关闭）。可在测试前录制以下话题，输出保存在工作区外，不提交 rosbag：
 
 ```bash
 ros2 bag record -o /tmp/vector_nav_check \
-  /clock /tf /tf_static /scan /odometry/wheels /map /amcl_pose \
-  /plan /lookahead_arc /local_costmap/costmap /global_costmap/costmap \
-  /cmd_vel_nav /vector/cmd_vel_raw /cmd_vel /initialpose \
+  /clock /tf /tf_static /scan /scan_obstacles /odometry/wheels /map /amcl_pose \
+  /plan /local_plan /local_costmap/costmap /global_costmap/costmap \
+  /cmd_vel_nav /vector/cmd_vel_smoothed /vector/cmd_vel_raw /cmd_vel /initialpose \
   /navigate_to_pose/_action/status
 ```
 
@@ -131,7 +158,7 @@ ros2 topic pub --once /vector/navigation/request_region std_msgs/msg/String \
 
 仅运行原有客户端时使用 `start_nav2:=false`。该模式不会启动 AMCL、Nav2、RViz 或限速器。
 
-## 六点顺序导航
+## 五点顺序导航
 
 `sequential_waypoint_navigator` 按 `config/navigation.yaml` 中的 `route` 顺序，
 逐个向 Nav2 的 `/navigate_to_pose` action 发送 `regions.yaml` 中的位姿。只有当前
@@ -152,4 +179,4 @@ ros2 launch vector_rosbot_navigation navigation.launch.py \
 ros2 topic echo /vector/navigation/sequence_status
 ```
 
-状态依次为 `ready`、`started`、`arrived`，完成全部六点后为 `complete`。
+状态依次为 `ready`、`started`、`arrived`，完成全部五点后为 `complete`。

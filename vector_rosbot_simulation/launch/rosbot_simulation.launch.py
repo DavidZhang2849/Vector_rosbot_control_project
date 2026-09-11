@@ -2,10 +2,12 @@
 
 import os
 from pathlib import Path
+import tempfile
 import xml.etree.ElementTree as ET
 
 from ament_index_python.packages import (
     PackageNotFoundError,
+    get_package_prefix,
     get_package_share_directory,
 )
 from launch import LaunchDescription, LaunchService
@@ -14,9 +16,11 @@ from launch.actions import (
     DeclareLaunchArgument,
     IncludeLaunchDescription,
     OpaqueFunction,
+    RegisterEventHandler,
     SetEnvironmentVariable,
     TimerAction,
 )
+from launch.event_handlers import OnShutdown
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
 from launch_ros.actions import Node, SetRemap
@@ -100,6 +104,55 @@ def launch_setup(context):
         apply_nvidia_env = nvidia_prime == "true"
 
     actions = []
+    # Add our CPU sensor to a temporary world, preserving the vendor assets.
+    # Keeping it independent from map_lidar makes newly spawned collisions
+    # visible even when gpu_lidar is unavailable on this machine.
+    world_tree = ET.parse(gz_world)
+    world_element = world_tree.getroot().find("world")
+    library = (
+        Path(get_package_prefix("vector_rosbot_simulation"))
+        / "lib" / "libvector_obstacle_scan.so"
+    )
+    if not library.is_file():
+        raise RuntimeError(f"Build vector_rosbot_simulation first; missing {library}")
+    plugin = ET.SubElement(world_element, "plugin", {
+        "filename": str(library),
+        "name": "vector_rosbot_simulation::ObstacleScan",
+    })
+    for key, value in {
+        "model_name": "rosbot", "frame_id": "base_link",
+        "topic": "/vector/scan_obstacles", "rate": "20.0",
+        "samples": "720", "max_range": "3.5",
+        "min_height": LaunchConfiguration("obstacle_min_height").perform(context),
+        "max_height": LaunchConfiguration("obstacle_max_height").perform(context),
+        "unknown_geometry_size": LaunchConfiguration(
+            "obstacle_unknown_geometry_size"
+        ).perform(context),
+    }.items():
+        ET.SubElement(plugin, key).text = value
+    if LaunchConfiguration("gpu_sensors").perform(context).lower() == "false":
+        for element in list(world_element.findall("plugin")):
+            if element.get("name", "").endswith("::Sensors"):
+                world_element.remove(element)
+    # Preserve relative world resource URIs after moving the generated file.
+    for uri in world_tree.iter("uri"):
+        value = (uri.text or "").strip()
+        if value and "://" not in value and not Path(value).is_absolute():
+            uri.text = str((gz_world.parent / value).resolve())
+    generated_world = tempfile.TemporaryDirectory(prefix="vector_obstacles_")
+    gz_world = Path(generated_world.name) / "world.sdf"
+    world_tree.write(gz_world, encoding="utf-8", xml_declaration=True)
+    actions.append(RegisterEventHandler(OnShutdown(on_shutdown=[
+        OpaqueFunction(function=lambda context: generated_world.cleanup() or [])
+    ])))
+    actions.append(Node(
+        package="ros_gz_bridge",
+        executable="parameter_bridge",
+        name="gz_obstacle_scan_bridge",
+        arguments=["/vector/scan_obstacles@sensor_msgs/msg/LaserScan[gz.msgs.LaserScan"],
+        remappings=[("/vector/scan_obstacles", "/scan_obstacles")],
+        output="screen",
+    ))
     if apply_nvidia_env:
         actions.extend(
             [
@@ -389,6 +442,30 @@ def generate_launch_description() -> LaunchDescription:
                     "Apply the NVIDIA/PRIME/EGL render-offload environment. "
                     "'auto' enables it only when /dev/nvidia0 and /dev/nvidiactl "
                     "exist, which is required for the offload to be usable."
+                ),
+            ),
+            DeclareLaunchArgument(
+                "gpu_sensors",
+                default_value="true",
+                choices=["true", "false"],
+                description=(
+                    "Enable Gazebo GPU cameras/lidar. Set false if the renderer "
+                    "crashes; CPU obstacle scans and map_lidar remain available."
+                ),
+            ),
+            DeclareLaunchArgument(
+                "obstacle_min_height", default_value="0.03",
+                description="Bottom of CPU obstacle detection band above base_link (m).",
+            ),
+            DeclareLaunchArgument(
+                "obstacle_max_height", default_value="0.6",
+                description="Top of CPU obstacle detection band above base_link (m).",
+            ),
+            DeclareLaunchArgument(
+                "obstacle_unknown_geometry_size", default_value="1.0",
+                description=(
+                    "Conservative cubic fallback size for an unresolvable "
+                    "collision geometry (m); scanning continues with a warning."
                 ),
             ),
             DeclareLaunchArgument(

@@ -11,7 +11,7 @@ from launch.actions import (
 )
 from launch.conditions import IfCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
-from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
+from launch.substitutions import LaunchConfiguration, PathJoinSubstitution, PythonExpression
 from launch_ros.actions import Node, SetRemap
 from launch_ros.parameter_descriptions import ParameterValue
 from launch_ros.substitutions import FindPackageShare
@@ -41,6 +41,10 @@ def generate_launch_description() -> LaunchDescription:
             "odom_topic": LaunchConfiguration("odom_topic"),
             "update_min_a": LaunchConfiguration("amcl_update_min_a"),
             "update_min_d": LaunchConfiguration("amcl_update_min_d"),
+            "observation_sources": PythonExpression([
+                "'scan scene' if '", LaunchConfiguration("use_sim_obstacles"),
+                "'.lower() == 'true' else 'scan'",
+            ]),
         },
         convert_types=True,
     )
@@ -78,6 +82,13 @@ def generate_launch_description() -> LaunchDescription:
         [
             DeclareLaunchArgument("start_nav2", default_value="true"),
             DeclareLaunchArgument("use_sim_time", default_value="true"),
+            DeclareLaunchArgument(
+                "use_sim_obstacles", default_value=use_sim_time,
+                description=(
+                    "Require the live Gazebo CPU obstacle scan in both costmaps. "
+                    "Defaults to use_sim_time; real robots use their /scan."
+                ),
+            ),
             DeclareLaunchArgument(
                 "map",
                 default_value=PathJoinSubstitution(
@@ -121,7 +132,7 @@ def generate_launch_description() -> LaunchDescription:
                 "start_waypoint_sequence",
                 default_value="false",
                 description=(
-                    "Automatically navigate through start and the five configured "
+                    "Automatically navigate through the five configured "
                     "waypoints, waiting at least five seconds after each arrival."
                 ),
             ),
@@ -147,9 +158,23 @@ def generate_launch_description() -> LaunchDescription:
                             # Send controller AND recovery velocities through smoothing.
                             # Remap the smoother's output separately to avoid feedback.
                             SetRemap(src="cmd_vel", dst="/cmd_vel_nav"),
-                            SetRemap(src="cmd_vel_smoothed", dst="/vector/cmd_vel_raw"),
+                            SetRemap(src="cmd_vel_smoothed", dst="/vector/cmd_vel_smoothed"),
                             nav2,
                         ]
+                    ),
+                    # Gate both DWB and recovery commands after smoothing.
+                    # Humble recovery behaviors can otherwise keep moving on
+                    # the last costmap even after an observation source dies.
+                    Node(
+                        package="vector_rosbot_navigation",
+                        executable="scan_watchdog",
+                        parameters=[nav2_params, {
+                            "use_sim_time": use_sim_time,
+                            "require_scene_scan": ParameterValue(
+                                LaunchConfiguration("use_sim_obstacles"), value_type=bool
+                            ),
+                        }],
+                        output="screen",
                     ),
                     Node(
                         package="rviz2",

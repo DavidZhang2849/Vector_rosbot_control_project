@@ -16,12 +16,12 @@ REGIONS_FILE = (
 )
 
 
-def test_configured_route_has_six_verified_waypoints():
+def test_configured_route_has_five_verified_waypoints():
     frame_id, regions = load_verified_route(REGIONS_FILE, DEFAULT_ROUTE)
 
     assert frame_id == "map"
     assert list(regions) == DEFAULT_ROUTE
-    assert len(regions) == 6
+    assert len(regions) == 5
 
 
 def test_unverified_waypoint_is_rejected(tmp_path):
