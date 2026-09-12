@@ -6,14 +6,15 @@
 ros2 launch vector_rosbot_simulation rosbot_simulation.launch.py
 ```
 
-该入口使用 ROSbot XL 的 `manipulation` 配置，其中已挂载 `LDR06`
-（RPLIDAR S3）。RViz 默认订阅 `/scan` 并以红色点显示 360° 扫描结果；
-不需要 RViz 时可传入 `rviz:=false`。
+启动入口会在启动前自动回收**运行同一比赛世界**的残留 Gazebo 进程及其子进程，
+避免新的控制器连接到旧的 `/controller_manager`，从而出现
+`Controller already loaded`。它不会终止运行其他世界的 Gazebo 仿真；因此以后
+不需要为这个问题手动执行 `pkill`。
 
-Gazebo 会在右侧加载 `Laser scan` 面板。由于 ROSbot 是启动后动态生成的，
-Gazebo Fortress 的该面板不会自动刷新传感器列表：机器人出现后，在面板中
-点击圆形刷新按钮，选择 `/scan`，保持 `Display Lidar Visual` 勾选即可显示
-命中点；勾选 `Show Non-Hitting Rays` 可以同时显示未命中的量程射线。
+该入口使用 ROSbot XL 的 `manipulation` 配置，其中已挂载 `LDR06`
+（RPLIDAR S3）。默认启动项目自带 RViz，但不再向 Gazebo 注入容易产生
+`Lidar pointer is not set` 的雷达面板。若只需运行仿真而不打开 RViz，可传入
+`rviz:=false`。
 
 可在另一个终端确认雷达是否正常：
 

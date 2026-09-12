@@ -1,0 +1,49 @@
+rgbd_yolo_node:
+  ros__parameters:
+    use_sim_time: true
+    model_path: /home/david/husarion_rosbot_ws/perception_data/wpr_yolo/weights/best.pt
+    device: cpu
+    image_size: 640
+    confidence_threshold: 0.50
+    target_classes:
+      - apple
+      - banana
+      - beer
+      - bleach_cleanser
+      - bowl
+      - chips_can
+      - coke_can
+      - cracker_box
+      - gelatin_box
+      - master_chef_can
+      - mustard_bottle
+      - pitcher_base
+      - potted_meat_can
+      - pudding_box
+      - sugar_box
+      - tomato_soup_can
+      - tuna_fish_can
+      - windex_bottle
+    rgb_topic: /overhead_camera/color/image_raw
+    aligned_depth_topic: /overhead_camera/aligned_depth_to_color/image_raw
+    camera_info_topic: /overhead_camera/color/camera_info
+    output_topic: /vector/perception/detections_3d
+    debug_image_topic: /vector/perception/debug_image
+    debug_marker_topic: /vector/perception/debug_markers
+    target_frame: base_link
+    minimum_depth: 0.28
+    maximum_depth: 5.0
+    roi_scale: 0.50
+    # Dynamic local support-plane filter: no fixed table height is assumed.
+    surface_filter_enabled: true
+    minimum_surface_clearance: 0.015
+    support_ring_scale: 1.35
+    minimum_support_pixels: 50
+    # Reject table-edge boxes that span an implausibly large image region.
+    geometry_filter_enabled: true
+    maximum_box_area_ratio: 0.08
+    maximum_box_width_ratio: 0.45
+    maximum_box_height_ratio: 0.65
+    sync_queue_size: 5
+    sync_slop: 0.08
+    inference_rate: 2.0

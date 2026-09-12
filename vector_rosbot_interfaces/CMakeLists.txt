@@ -9,6 +9,8 @@ find_package(std_msgs REQUIRED)
 
 rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/CompetitionStatus.msg"
+  "msg/CornerObservation.msg"
+  "msg/CornerObservationArray.msg"
   "msg/DetectedObject.msg"
   "msg/DetectedObjectArray.msg"
   "msg/ObjectCount.msg"
@@ -23,4 +25,3 @@ rosidl_generate_interfaces(${PROJECT_NAME}
 
 ament_export_dependencies(rosidl_default_runtime)
 ament_package()
-

@@ -7,6 +7,7 @@ import rclpy
 from rclpy.node import Node
 from std_srvs.srv import Trigger
 from vector_rosbot_interfaces.msg import (
+    DetectedObject,
     DetectedObjectArray,
     ObjectCount,
     ObjectCountArray,
@@ -25,12 +26,16 @@ class ObjectCounter(Node):
         )
         self.declare_parameter("counts_topic", "/vector/perception/counts")
         self.declare_parameter("markers_topic", "/vector/perception/markers")
+        self.declare_parameter(
+            "stable_objects_topic", "/vector/perception/stable_objects"
+        )
         self.declare_parameter("map_frame", "map")
         # ROS 2 cannot infer the element type of an empty array parameter.
         # A single empty string keeps this parameter typed as string[].
         self.declare_parameter("target_classes", [""])
         self.declare_parameter("minimum_confidence", 0.60)
         self.declare_parameter("deduplication_distance", 0.08)
+        self.declare_parameter("minimum_observations", 3)
 
         self.map_frame = str(self.get_parameter("map_frame").value).lstrip("/")
         self.minimum_confidence = float(
@@ -38,6 +43,9 @@ class ObjectCounter(Node):
         )
         self.deduplication_distance = float(
             self.get_parameter("deduplication_distance").value
+        )
+        self.minimum_observations = max(
+            1, int(self.get_parameter("minimum_observations").value)
         )
         self.target_classes = [
             normalize_class_name(name)
@@ -51,6 +59,9 @@ class ObjectCounter(Node):
         input_topic = str(self.get_parameter("input_topic").value)
         counts_topic = str(self.get_parameter("counts_topic").value)
         markers_topic = str(self.get_parameter("markers_topic").value)
+        stable_objects_topic = str(
+            self.get_parameter("stable_objects_topic").value
+        )
         self.subscription = self.create_subscription(
             DetectedObjectArray, input_topic, self._on_detections, 10
         )
@@ -59,6 +70,9 @@ class ObjectCounter(Node):
         )
         self.markers_publisher = self.create_publisher(
             MarkerArray, markers_topic, 10
+        )
+        self.stable_objects_publisher = self.create_publisher(
+            DetectedObjectArray, stable_objects_topic, 10
         )
         self.target_service = self.create_service(
             SetTaskTargets,
@@ -70,15 +84,16 @@ class ObjectCounter(Node):
         )
         self.get_logger().info(
             "Counter ready. It accepts only detections already transformed to "
-            f"frame '{self.map_frame}'."
+            f"frame '{self.map_frame}' and confirms each object after "
+            f"{self.minimum_observations} observations."
         )
 
     def _set_targets(self, request, response):
         targets = [normalize_class_name(name) for name in request.target_classes]
         targets = list(dict.fromkeys(name for name in targets if name))
-        if len(targets) != 3:
+        if not targets:
             response.accepted = False
-            response.message = "Exactly three distinct non-empty classes are required."
+            response.message = "At least one distinct non-empty class is required."
             return response
 
         self.target_classes = targets
@@ -156,16 +171,31 @@ class ObjectCounter(Node):
                             detected.size.y,
                             detected.size.z,
                         ),
+                        "observations": 1,
                         "marker_id": self.next_marker_id,
                     }
                 )
                 self.next_marker_id += 1
                 changed = True
-            elif detected.confidence > known[match]["confidence"]:
-                # Keep the most confident location instead of creating an FP.
-                known[match]["position"] = position
-                known[match]["confidence"] = float(detected.confidence)
-                changed = True
+            else:
+                track = known[match]
+                previous_observations = track["observations"]
+                track["observations"] += 1
+                if (
+                    previous_observations < self.minimum_observations
+                    <= track["observations"]
+                ):
+                    changed = True
+                if detected.confidence > track["confidence"]:
+                    # Keep the most confident location instead of creating an FP.
+                    track["position"] = position
+                    track["confidence"] = float(detected.confidence)
+                    track["size"] = (
+                        detected.size.x,
+                        detected.size.y,
+                        detected.size.z,
+                    )
+                    changed = True
 
         if changed:
             self._publish_results(message.header.stamp)
@@ -180,23 +210,53 @@ class ObjectCounter(Node):
         for class_name in ordered_classes:
             count = ObjectCount()
             count.class_name = class_name
-            count.count = len(self.tracked[class_name])
+            count.count = len(self._confirmed_tracks(class_name))
             counts.counts.append(count)
         self.counts_publisher.publish(counts)
 
         markers = MarkerArray()
         for class_name in ordered_classes:
-            for tracked in self.tracked[class_name]:
+            for tracked in self._confirmed_tracks(class_name):
                 markers.markers.extend(
                     self._make_markers(class_name, tracked, now)
                 )
         self.markers_publisher.publish(markers)
+        self._publish_stable_objects(ordered_classes, now)
 
         if ordered_classes:
             printable = ", ".join(
-                f"{name}: {len(self.tracked[name])}" for name in ordered_classes
+                f"{name}: {len(self._confirmed_tracks(name))}"
+                for name in ordered_classes
             )
             self.get_logger().info(f"RESULT {printable}")
+
+    def _confirmed_tracks(self, class_name: str) -> List[Dict]:
+        return [
+            track
+            for track in self.tracked[class_name]
+            if track["observations"] >= self.minimum_observations
+        ]
+
+    def _publish_stable_objects(self, ordered_classes, stamp) -> None:
+        """Publish only repeated, map-frame observations for answer generation."""
+        stable_objects = DetectedObjectArray()
+        stable_objects.header.frame_id = self.map_frame
+        stable_objects.header.stamp = stamp
+        for class_name in ordered_classes:
+            for track in self._confirmed_tracks(class_name):
+                detected = DetectedObject()
+                detected.tracking_id = str(track["tracking_id"])
+                detected.class_name = class_name
+                detected.confidence = float(track["confidence"])
+                detected.pose.position.x = float(track["position"][0])
+                detected.pose.position.y = float(track["position"][1])
+                detected.pose.position.z = float(track["position"][2])
+                detected.pose.orientation.w = 1.0
+                detected.size.x = float(track["size"][0])
+                detected.size.y = float(track["size"][1])
+                detected.size.z = float(track["size"][2])
+                stable_objects.objects.append(detected)
+        self.stable_objects_publisher.publish(stable_objects)
 
     def _make_markers(self, class_name, tracked, stamp):
         base_id = int(tracked["marker_id"]) * 2
@@ -238,9 +298,7 @@ class ObjectCounter(Node):
         label.color.g = 1.0
         label.color.b = 1.0
         label.color.a = 1.0
-        label.text = (
-            f"{class_name} ({tracked['confidence']:.2f})"
-        )
+        label.text = f"{class_name} ({tracked['confidence']:.2f})"
         return [sphere, label]
 
 

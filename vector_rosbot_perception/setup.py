@@ -25,6 +25,7 @@ setup(
             "image_observer = vector_rosbot_perception.image_observer:main",
             "mock_detector = vector_rosbot_perception.mock_detector:main",
             "object_counter = vector_rosbot_perception.object_counter:main",
+            "rgbd_yolo_node = vector_rosbot_perception.rgbd_yolo_node:main",
         ],
     },
 )

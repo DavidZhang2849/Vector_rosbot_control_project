@@ -1,6 +1,5 @@
-# Exactly three English class names are expected by the current competition.
+# One or more English class names supplied by the referee.
 string[] target_classes
 ---
 bool accepted
 string message
-
