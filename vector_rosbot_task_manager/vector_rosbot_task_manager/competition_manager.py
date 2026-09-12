@@ -97,7 +97,7 @@ class CompetitionManager(Node):
 
         initial_state = (
             CompetitionStatus.READY
-            if len(self.targets) == 3
+            if self.targets
             else CompetitionStatus.WAITING_FOR_TARGETS
         )
         self.state = initial_state
@@ -154,14 +154,14 @@ class CompetitionManager(Node):
             return response
 
         targets = normalize_targets(request.target_classes)
-        if len(targets) != 3:
+        if not targets:
             response.accepted = False
-            response.message = "Exactly three distinct non-empty classes are required."
+            response.message = "At least one distinct non-empty class is required."
             return response
 
         self.targets = targets
         self.perception_targets_synced = False
-        self._set_state(CompetitionStatus.READY, "Three target classes accepted.")
+        self._set_state(CompetitionStatus.READY, "Target classes accepted.")
         self._forward_targets_to_perception()
         response.accepted = True
         response.message = f"Ready with targets: {', '.join(self.targets)}"
@@ -169,9 +169,9 @@ class CompetitionManager(Node):
 
     def _start(self, request, response):
         del request
-        if len(self.targets) != 3:
+        if not self.targets:
             response.success = False
-            response.message = "Set exactly three targets before start."
+            response.message = "Set at least one target before start."
             return response
         if self.targets_locked:
             response.success = False
@@ -193,7 +193,7 @@ class CompetitionManager(Node):
         self.auto_start_used = False
         self._set_state(
             CompetitionStatus.WAITING_FOR_TARGETS,
-            "Reset complete; waiting for three targets.",
+            "Reset complete; waiting for target classes.",
         )
         response.success = True
         response.message = "Manager reset."
@@ -341,7 +341,7 @@ class CompetitionManager(Node):
         }
 
     def _tick(self) -> None:
-        if len(self.targets) == 3 and not self.perception_targets_synced:
+        if self.targets and not self.perception_targets_synced:
             self._forward_targets_to_perception()
 
         if (
