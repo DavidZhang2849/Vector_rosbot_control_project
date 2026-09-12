@@ -23,6 +23,9 @@ setup(
     entry_points={
         "console_scripts": [
             "region_registry = vector_rosbot_mapping.region_registry:main",
+            "map_lidar = vector_rosbot_mapping.map_lidar:main",
+            "wheel_odometry_tf = "
+            "vector_rosbot_mapping.wheel_odometry_tf:main",
         ],
     },
 )

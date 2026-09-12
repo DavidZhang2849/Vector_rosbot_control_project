@@ -1,0 +1,98 @@
+[
+ {
+  "name": "rect2_start",
+  "cmd": {},
+  "hold": 1.0,
+  "tail": 0.5,
+  "idle": 0.5,
+  "settle": 3.0
+ },
+ {
+  "name": "rect2_leg_1",
+  "cmd": {
+   "vx": 0.15
+  },
+  "hold": 2.0,
+  "tail": 0.5,
+  "idle": 0.5,
+  "settle": 0.5,
+  "teleport": false
+ },
+ {
+  "name": "rect2_turn_1",
+  "cmd": {
+   "wz": 0.2
+  },
+  "hold": 7.854,
+  "tail": 0.5,
+  "idle": 0.5,
+  "settle": 0.5,
+  "teleport": false
+ },
+ {
+  "name": "rect2_leg_2",
+  "cmd": {
+   "vx": 0.15
+  },
+  "hold": 2.0,
+  "tail": 0.5,
+  "idle": 0.5,
+  "settle": 0.5,
+  "teleport": false
+ },
+ {
+  "name": "rect2_turn_2",
+  "cmd": {
+   "wz": 0.2
+  },
+  "hold": 7.854,
+  "tail": 0.5,
+  "idle": 0.5,
+  "settle": 0.5,
+  "teleport": false
+ },
+ {
+  "name": "rect2_leg_3",
+  "cmd": {
+   "vx": 0.15
+  },
+  "hold": 2.0,
+  "tail": 0.5,
+  "idle": 0.5,
+  "settle": 0.5,
+  "teleport": false
+ },
+ {
+  "name": "rect2_turn_3",
+  "cmd": {
+   "wz": 0.2
+  },
+  "hold": 7.854,
+  "tail": 0.5,
+  "idle": 0.5,
+  "settle": 0.5,
+  "teleport": false
+ },
+ {
+  "name": "rect2_leg_4",
+  "cmd": {
+   "vx": 0.15
+  },
+  "hold": 2.0,
+  "tail": 0.5,
+  "idle": 0.5,
+  "settle": 0.5,
+  "teleport": false
+ },
+ {
+  "name": "rect2_turn_4",
+  "cmd": {
+   "wz": 0.2
+  },
+  "hold": 7.854,
+  "tail": 2.0,
+  "idle": 0.5,
+  "settle": 0.5,
+  "teleport": false
+ }
+]

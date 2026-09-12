@@ -21,6 +21,7 @@ class NamedNavigationClient(Node):
         self.declare_parameter("regions_file", "")
         self.declare_parameter("request_topic", "/vector/navigation/request_region")
         self.declare_parameter("navigate_action", "/navigate_to_pose")
+        self.declare_parameter("status_topic", "/vector/navigation/status")
         self.declare_parameter("allow_unverified_regions", False)
 
         configured_path = str(self.get_parameter("regions_file").value)
@@ -42,14 +43,20 @@ class NamedNavigationClient(Node):
 
         request_topic = str(self.get_parameter("request_topic").value)
         action_name = str(self.get_parameter("navigate_action").value)
+        status_topic = str(self.get_parameter("status_topic").value)
         self.client = ActionClient(self, NavigateToPose, action_name)
         self.subscription = self.create_subscription(
             String, request_topic, self._on_request, 10
         )
+        # Surface navigation outcome so an orchestrator (competition_manager)
+        # can sequence several named goals.  Values: started:<name>,
+        # succeeded:<name>, failed:<name>, cancelled:<name>.
+        self.status_publisher = self.create_publisher(String, status_topic, 10)
         self.cancel_service = self.create_service(
             Trigger, "/vector/navigation/cancel", self._cancel
         )
         self.active_goal = None
+        self._pending_region = ""
         self.get_logger().info(
             f"Send a std_msgs/String region name to {request_topic}."
         )
@@ -83,10 +90,14 @@ class NamedNavigationClient(Node):
             )
             return
 
-        if not self.client.wait_for_server(timeout_sec=1.0):
+        # Nav2 lifecycle nodes take a few seconds to become active after the
+        # launch.  Wait generously so a goal sent right after startup is not
+        # rejected before bt_navigator is ready.
+        if not self.client.wait_for_server(timeout_sec=30.0):
             self.get_logger().error(
                 "Nav2 action server is unavailable. Start Nav2 and check lifecycle nodes."
             )
+            self._publish_status("failed", name)
             return
 
         position = region.get("position", [])
@@ -107,13 +118,16 @@ class NamedNavigationClient(Node):
         goal.pose.pose.orientation.w = float(orientation[3])
 
         self.get_logger().info(f"Sending Nav2 goal for region '{name}'.")
+        self._pending_region = name
+        self._publish_status("started", name)
         future = self.client.send_goal_async(goal, feedback_callback=self._feedback)
         future.add_done_callback(self._goal_response)
 
     def _goal_response(self, future) -> None:
         goal_handle = future.result()
         if not goal_handle.accepted:
-            self.get_logger().error("Nav2 rejected the goal.")
+            self.get_logger().error(f"Nav2 rejected the goal for region '{self._pending_region}'.")
+            self._publish_status("failed", self._pending_region)
             return
 
         self.active_goal = goal_handle
@@ -131,8 +145,10 @@ class NamedNavigationClient(Node):
         self.active_goal = None
         if status == GoalStatus.STATUS_SUCCEEDED:
             self.get_logger().info("Navigation succeeded.")
+            self._publish_status("succeeded", self._pending_region)
         else:
             self.get_logger().error(f"Navigation ended with status code {status}.")
+            self._publish_status("failed", self._pending_region)
 
     def _cancel(self, request, response):
         del request
@@ -141,10 +157,16 @@ class NamedNavigationClient(Node):
             response.message = "No active navigation goal."
             return response
 
+        self._publish_status("cancelled", self._pending_region)
         self.active_goal.cancel_goal_async()
         response.success = True
         response.message = "Cancel request sent to Nav2."
         return response
+
+    def _publish_status(self, outcome: str, region: str) -> None:
+        message = String()
+        message.data = f"{outcome}:{region}"
+        self.status_publisher.publish(message)
 
 
 def main(args=None) -> None:

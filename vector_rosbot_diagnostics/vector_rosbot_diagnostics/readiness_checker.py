@@ -16,7 +16,7 @@ class ReadinessChecker(Node):
         super().__init__("readiness_checker")
         self.declare_parameter(
             "required_topics",
-            ["/tf", "/odom", "/scan", "/camera/color/image_raw"],
+            ["/tf", "/odometry/wheels", "/scan", "/camera/color/image_raw"],
         )
         self.declare_parameter(
             "required_transforms",

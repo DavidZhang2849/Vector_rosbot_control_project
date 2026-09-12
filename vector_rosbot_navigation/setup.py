@@ -12,17 +12,22 @@ setup(
         ("share/" + package_name, ["package.xml"]),
         ("share/" + package_name + "/config", glob("config/*.yaml")),
         ("share/" + package_name + "/launch", glob("launch/*.launch.py")),
+        ("share/" + package_name + "/rviz", glob("rviz/*.rviz")),
     ],
     install_requires=["setuptools"],
+    tests_require=["pytest"],
     zip_safe=True,
     maintainer="Vector Team",
     maintainer_email="vector-team@example.com",
-    description="Named-region navigation helpers built on Nav2.",
+    description="ROSbot Nav2 navigation with AMCL, costmaps and RViz goals.",
     license="TODO",
     entry_points={
         "console_scripts": [
+            "scan_watchdog = vector_rosbot_navigation.scan_watchdog:main",
             "named_navigation_client = "
             "vector_rosbot_navigation.named_navigation_client:main",
+            "sequential_waypoint_navigator = "
+            "vector_rosbot_navigation.sequential_waypoint_navigator:main",
         ],
     },
 )

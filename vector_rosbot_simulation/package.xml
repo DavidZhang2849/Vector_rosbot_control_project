@@ -7,13 +7,19 @@
   <license>TODO</license>
 
   <buildtool_depend>ament_cmake</buildtool_depend>
+  <depend>ignition-gazebo6</depend>
+  <depend>ignition-plugin</depend>
+  <depend>ignition-common4</depend>
+  <exec_depend>ament_index_python</exec_depend>
   <exec_depend>husarion_gz_worlds</exec_depend>
   <exec_depend>launch</exec_depend>
   <exec_depend>launch_ros</exec_depend>
-  <exec_depend>nav2_common</exec_depend>
   <exec_depend>open_manipulator_x_description</exec_depend>
   <exec_depend>rosbot_gazebo</exec_depend>
+  <exec_depend>ros_gz_bridge</exec_depend>
   <exec_depend>rviz2</exec_depend>
+  <exec_depend>vector_rosbot_mapping</exec_depend>
+  <test_depend>ament_cmake_gtest</test_depend>
 
   <export>
     <build_type>ament_cmake</build_type>

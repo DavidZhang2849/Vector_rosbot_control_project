@@ -1,17 +1,28 @@
-# Replace every example coordinate after creating the official competition map.
-# A goal should be a collision-free approach pose, not the center of a table.
+# 区域坐标：单位为米，frame 为 map，以 maps/example_map.yaml 为准。
+# 正式比赛前仍建议在 RViz 里复核；需要临时禁用某位姿时把 verified 改 false。
 frame_id: map
 regions:
   start:
     position: [0.0, 0.0, 0.0]
     orientation: [0.0, 0.0, 0.0, 1.0]
-    verified: false
-  living_room_scan:
-    position: [1.0, 0.0, 0.0]
-    orientation: [0.0, 0.0, 0.0, 1.0]
-    verified: false
+    verified: true
+  living_room_scantable_1:
+    position: [-3.177015542984009, -0.9477481245994568, 0.0]
+    orientation: [0.0, 0.0, -0.07332002213415595, 0.9973084649967867]
+    verified: true
+  living_room_scantable_2:
+    position: [-2.259610891342163, 0.9192617535591125, 0.0]
+    orientation: [0.0, 0.0, -0.7024454845171237, 0.711739244802685]
+    verified: true
+  living_room_scantable_3:
+    position: [-1.0649206638336182, 1.1182092428207397, 0.0]
+    orientation: [0.0, 0.0, 0.7081183374343332, 0.7060937757757364]
+    verified: true
+  living_room_scantable_4:
+    position: [0.6759946942329407, -0.6169800758361816, 0.0]
+    orientation: [0.0, 0.0, 0.005074499333639825, 0.9999871246453691]
+    verified: true
   dining_table_approach:
-    position: [2.0, 0.0, 0.0]
-    orientation: [0.0, 0.0, 0.0, 1.0]
-    verified: false
-
+    position: [3.697765350341797, 4.630402088165283, 0.0]
+    orientation: [0.0, 0.0, -0.7009396165372681, 0.7132206208240109]
+    verified: true

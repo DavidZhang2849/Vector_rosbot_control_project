@@ -1,0 +1,7 @@
+[
+  {"name":"probe_static","cmd":{},"hold":6.0,"tail":1.5,"idle":1.0,"settle":3.0},
+  {"name":"probe_vx_010","cmd":{"vx":0.10},"hold":6.0,"tail":2.0,"idle":1.0,"settle":3.0},
+  {"name":"probe_wz_010","cmd":{"wz":0.10},"hold":10.0,"tail":2.0,"idle":1.0,"settle":3.0},
+  {"name":"probe_wz_025","cmd":{"wz":0.25},"hold":10.0,"tail":2.0,"idle":1.0,"settle":3.0},
+  {"name":"probe_wz_050","cmd":{"wz":0.50},"hold":10.0,"tail":2.0,"idle":1.0,"settle":3.0}
+]

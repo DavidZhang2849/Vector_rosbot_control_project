@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  CycloneDDS profile for the simulation tuning session.
+
+  Reason: the default auto-participant-index space of CycloneDDS is small
+  (0..9).  One simulation launch already starts ~12 ROS participants
+  (bridges, robot_state_publisher, joy/teleop, EKF, wheel_odometry_tf,
+  map_lidar, ...), so nodes started later fail with
+
+      Failed to find a free participant index for domain <N>
+
+  and then abort.  Raising the auto index space keeps the whole launch alive.
+  Used via CYCLONEDDS_URI, which session_env.sh exports.
+-->
+<CycloneDDS xmlns="https://cdds.io/config"
+            xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+            xsi:schemaLocation="https://cdds.io/config https://raw.githubusercontent.com/eclipse-cyclonedds/cyclonedds/master/etc/cyclonedds.xsd">
+  <Domain id="any">
+    <Discovery>
+      <MaxAutoParticipantIndex>500</MaxAutoParticipantIndex>
+    </Discovery>
+  </Domain>
+</CycloneDDS>
