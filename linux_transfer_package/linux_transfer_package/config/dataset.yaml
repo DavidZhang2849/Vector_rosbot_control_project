@@ -1,0 +1,24 @@
+path: .
+train: images/train
+val: images/val
+test: images/test
+
+names:
+  0: apple
+  1: banana
+  2: beer
+  3: bleach_cleanser
+  4: bowl
+  5: chips_can
+  6: coke_can
+  7: cracker_box
+  8: gelatin_box
+  9: master_chef_can
+  10: mustard_bottle
+  11: pitcher_base
+  12: potted_meat_can
+  13: pudding_box
+  14: sugar_box
+  15: tomato_soup_can
+  16: tuna_fish_can
+  17: windex_bottle
