@@ -104,6 +104,37 @@ def launch_setup(context):
         apply_nvidia_env = nvidia_prime == "true"
 
     actions = []
+
+    # 1. 注入所有依赖包的模型与地图环境变量，确保机器人/机械臂 Mesh 都能被找得到
+    try:
+        wpr_pkg_dir = get_package_share_directory("wpr_simulation_ros2")
+        wpr_models_dir = os.path.join(wpr_pkg_dir, "models")
+        wpr_worlds_dir = os.path.join(wpr_pkg_dir, "worlds")
+
+        # 增加机械臂和车身 description 包的路径注入
+        rosbot_desc_dir = get_package_share_directory("rosbot_description")
+        arm_desc_dir = get_package_share_directory("open_manipulator_x_description")
+
+        ign_path = os.environ.get("IGN_GAZEBO_RESOURCE_PATH", "")
+        resource_paths = f"{ign_path}:{wpr_pkg_dir}:{wpr_models_dir}:{wpr_worlds_dir}:{rosbot_desc_dir}:{arm_desc_dir}"
+
+        actions.append(
+            SetEnvironmentVariable(
+                "IGN_GAZEBO_RESOURCE_PATH",
+                resource_paths,
+            )
+        )
+        actions.append(
+            SetEnvironmentVariable(
+                "GAZEBO_MODEL_PATH",
+                resource_paths,
+            )
+        )
+        actions.append(SetEnvironmentVariable("IGN_GAZEBO_OFFLINE", "1"))
+    except Exception:
+        pass
+
+    # 2. RViz 启动控制
     # Add our CPU sensor to a temporary world, preserving the vendor assets.
     # Keeping it independent from map_lidar makes newly spawned collisions
     # visible even when gpu_lidar is unavailable on this machine.

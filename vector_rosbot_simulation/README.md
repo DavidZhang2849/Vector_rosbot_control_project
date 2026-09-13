@@ -24,16 +24,12 @@ ros2 launch vector_rosbot_simulation rosbot_simulation.launch.py rviz:=false
 因此 AMCL 的默认地图位姿为 `(-3, 1.5, 0)`。若 WPR
 安装在其他位置，传入 `wpr_share:=/path/to/share/wpr_simulation_ros2`。
 
-该入口使用 ROSbot XL 的 `manipulation` 配置，其中已挂载 `LDR06`
-（RPLIDAR S3）。由于本机 RTX 50xx 的 Gazebo `gpu_lidar` 无有效回波，入口
-将原始仿真流隔离到 `/scan_gazebo`，并启动 `map_lidar` 在匹配地图上生成唯一、
-确定性的 `/scan`。默认定位扫描频率为 60 Hz，可用 `lidar_rate:=频率` 调整；
-`odom → base_link` TF 默认以 100 Hz 短时外推，可用 `odom_tf_rate:=频率` 调整。扫描消息
-保留 Gazebo 位姿的采样时间，以便 AMCL 在转向时与同一时刻的里程计配对。
-Gazebo 默认启动图形界面，RViz 默认不启动；导航 RViz 可由
-`navigation.launch.py` 或比赛入口的 `rviz:=true` 打开。无桌面环境运行时传入
-`gz_headless_mode:=true`。
+启动入口会在启动前自动回收**运行同一比赛世界**的残留 Gazebo 进程及其子进程，
+避免新的控制器连接到旧的 `/controller_manager`，从而出现
+`Controller already loaded`。它不会终止运行其他世界的 Gazebo 仿真；因此以后
+不需要为这个问题手动执行 `pkill`。
 
+该入口使用 ROSbot XL 的 `manipulation` 配置，其中已挂载 `LDR06`
 实时避障另外启用 `vector_obstacle_scan` Gazebo 系统插件，以 20 Hz 从**当前场景**的碰撞包围盒生成 `/scan_obstacles`，并桥接到 ROS。它不读取保存地图、不依赖 GPU；运行中插入、移动和删除有 `collision` 的小物体都能更新扫描。Nav2 的两张代价地图默认同时使用此话题与 `/scan`。默认检测 `base_link` 上方 0.03–0.60 m，可通过 `obstacle_min_height`、`obstacle_max_height` 调整；这是覆盖底盘高度带的保守投影，并非实体二维雷达模型。
 
 插件随本包构建，依赖 Fortress 的 `ignition-gazebo6`、`ignition-plugin` 和 `ignition-common4` 开发库。启动时生成临时 world 加载插件，退出时清理，不修改厂商世界。支持 box、capsule、sphere、cylinder、ellipsoid、polyline、plane、heightmap 和 mesh；包围盒会扩大不规则物体，只有 visual 的物体不参与检测。无法解析精确尺寸的碰撞体会使用默认 1 m 的保守立方包围盒并继续扫描，可通过 `obstacle_unknown_geometry_size` 调整，不再让远处单个模型中断整套导航。详细边界和验收步骤见[导航说明](../vector_rosbot_navigation/README.md#costmap-与避障边界)。

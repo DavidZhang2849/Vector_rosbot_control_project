@@ -23,6 +23,7 @@ setup(
         "console_scripts": [
             "competition_manager = "
             "vector_rosbot_task_manager.competition_manager:main",
+            "answer_writer = vector_rosbot_task_manager.answer_writer:main",
         ],
     },
 )

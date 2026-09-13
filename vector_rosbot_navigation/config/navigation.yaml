@@ -11,6 +11,7 @@ sequential_waypoint_navigator:
     regions_file: ""
     navigate_action: /navigate_to_pose
     status_topic: /vector/navigation/sequence_status
+    perception_enable_service: /vector/perception/set_enabled
     wait_seconds: 5.0
     route:
       - living_room_scantable_1

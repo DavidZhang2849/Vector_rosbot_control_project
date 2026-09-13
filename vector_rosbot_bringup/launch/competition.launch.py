@@ -30,9 +30,13 @@ def generate_launch_description() -> LaunchDescription:
     use_mock_manipulation = LaunchConfiguration("use_mock_manipulation")
     dry_run = LaunchConfiguration("dry_run")
     run_manipulation = LaunchConfiguration("run_manipulation_stage")
-    rviz = LaunchConfiguration("rviz")
+    write_answers = LaunchConfiguration("write_answers")
+    group_number = LaunchConfiguration("group_number")
+    output_directory = LaunchConfiguration("output_directory")
+    map_aligned_to_gazebo = LaunchConfiguration("map_aligned_to_gazebo")
     map_file = LaunchConfiguration("map")
     gz_world = LaunchConfiguration("gz_world")
+    rviz = LaunchConfiguration("rviz")
 
     task_parameters = PathJoinSubstitution(
         [
@@ -55,13 +59,16 @@ def generate_launch_description() -> LaunchDescription:
         [
             DeclareLaunchArgument("start_simulation", default_value="true"),
             DeclareLaunchArgument("start_nav2", default_value="true"),
+            DeclareLaunchArgument("rviz", default_value="true"),
             DeclareLaunchArgument("use_sim_time", default_value="true"),
             DeclareLaunchArgument("use_mock_perception", default_value="false"),
             DeclareLaunchArgument("use_mock_manipulation", default_value="true"),
-            DeclareLaunchArgument("dry_run", default_value="false"),
+            DeclareLaunchArgument("dry_run", default_value="true"),
+            DeclareLaunchArgument("write_answers", default_value="false"),
+            DeclareLaunchArgument("group_number", default_value="0"),
+            DeclareLaunchArgument("output_directory", default_value=""),
             DeclareLaunchArgument(
-                "rviz", default_value="false",
-                description="Open the navigation RViz (map + scan + path/costmap).",
+                "map_aligned_to_gazebo", default_value="false"
             ),
             DeclareLaunchArgument(
                 "run_manipulation_stage", default_value="false"
@@ -140,7 +147,29 @@ def generate_launch_description() -> LaunchDescription:
                         "run_manipulation_stage": ParameterValue(
                             run_manipulation, value_type=bool
                         ),
-                        "regions_file": regions_file,
+                        "use_sim_time": ParameterValue(
+                            use_sim_time, value_type=bool
+                        ),
+                    },
+                ],
+                output="screen",
+            ),
+            Node(
+                package="vector_rosbot_task_manager",
+                executable="answer_writer",
+                parameters=[
+                    task_parameters,
+                    {
+                        "write_enabled": ParameterValue(
+                            write_answers, value_type=bool
+                        ),
+                        "group_number": ParameterValue(
+                            group_number, value_type=int
+                        ),
+                        "output_directory": output_directory,
+                        "map_aligned_to_gazebo": ParameterValue(
+                            map_aligned_to_gazebo, value_type=bool
+                        ),
                         "use_sim_time": ParameterValue(
                             use_sim_time, value_type=bool
                         ),

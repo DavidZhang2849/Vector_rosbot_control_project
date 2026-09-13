@@ -1,18 +1,26 @@
 image_observer:
   ros__parameters:
-    image_topic: /camera/color/image_raw
+    image_topic: /overhead_camera/color/image_raw
 
 object_counter:
   ros__parameters:
     input_topic: /vector/perception/detections_3d
     counts_topic: /vector/perception/counts
     markers_topic: /vector/perception/markers
+    stable_objects_topic: /vector/perception/stable_objects
     map_frame: map
     # Keep one empty item so ROS 2 infers string[]; the node filters it out.
     target_classes: [""]
-    minimum_confidence: 0.60
-    # Tune against localization noise and minimum spacing between real objects.
-    deduplication_distance: 0.08
+    # Inclusive counter threshold: confidence >= 0.65 enters tracking/counting.
+    # Keep this equal to rgbd_yolo_node.confidence_threshold in
+    # yolo_tf_debug.yaml so a detector change cannot silently admit weaker
+    # candidates here; the measured table/leg-gap false positives stay <= 0.60
+    # while the real tabletop objects score 0.95-0.99.
+    minimum_confidence: 0.65
+    # Maximum map-frame drift when matching the same physical object.
+    deduplication_distance: 0.12
+    # Require repeated observations before publishing a scoring candidate.
+    minimum_observations: 5
 
 mock_detector:
   ros__parameters:
@@ -20,3 +28,9 @@ mock_detector:
     detections_file: ""
     output_topic: /vector/perception/detections_3d
     publish_period: 0.0
+
+# The real RGB-D node reads the complete model/topic configuration from
+# yolo_tf_debug.yaml and is enabled only with use_yolo:=true.
+rgbd_yolo_node:
+  ros__parameters:
+    use_sim_time: true

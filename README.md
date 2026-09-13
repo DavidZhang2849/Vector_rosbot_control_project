@@ -2,14 +2,56 @@
 
 这是 Vector 队用于 2026 东南大学 RoboCup@Home 校赛的 ROS 2 中央仓库。它只保存团队自研的上层代码；ROSbot、OpenMANIPULATOR-X、Gazebo 等厂商代码通过 `dependencies.repos` 管理，不复制进本仓库。
 
-当前版本以教学型脚手架为基础：接口、配置、launch 和少量安全的示例节点已经放好，DWB 实时避障导航已接入，识别和真实抓取算法仍需要团队逐步完成。导航等待手动目标，运动演示默认关闭。
+当前版本已接入 DWB 实时避障导航和 RGB-D YOLO 三维识别。五点巡检期间相机与
+YOLO 识别全程保持开启，使用团队权重 `best.pt` 持续检测有效距离内的物体；
+航点导航由操作员在仿真和 RViz 就绪后手动启动。真实抓取算法仍需继续完成。
 
-## 仿真启动与航点导航
-ros2 launch vector_rosbot_simulation rosbot_simulation.launch.py
+## 五航点相机巡检
 
-ros2 launch vector_rosbot_navigation navigation.launch.py
+第一步，用一个 launch 启动 Gazebo 仿真世界、Nav2、RViz（`navigation.rviz`）以及
+持续运行的 RGB-D YOLO 识别。模型默认使用团队权重
+`perception_data/wpr_yolo/weights/best.pt`，无需再手动 export：
 
-ros2 run vector_rosbot_navigation sequential_waypoint_navigator  --ros-args -p use_sim_time:=true
+```bash
+source ~/husarion_rosbot_ws/install/setup.bash
+ros2 launch vector_rosbot_bringup waypoint_inspection.launch.py \
+  gz_world:=/home/steno/wpr_ros2_ws/src/wpr_simulation_ros2/worlds/example.world
+```
+
+该 launch **不会**自动开始巡检，会一直等待操作员。等 Gazebo、Nav2 和 RViz 就绪
+后，在另一个终端启动五航点导航：
+
+```bash
+source ~/husarion_rosbot_ws/install/setup.bash
+ros2 run vector_rosbot_navigation sequential_waypoint_navigator --ros-args -p use_sim_time:=true
+```
+
+导航节点会先确认 Nav2 的 `bt_navigator` 已进入 active 状态，再发送第一个航点，
+避免目标被拒。也可用 `model_path:=/absolute/path/to/model.pt` 或
+`VECTOR_YOLO_MODEL` 覆盖默认权重。正式比赛的专用类别必须使用团队训练的
+`best.pt`。启动前可运行完整环境检查：
+
+```bash
+./src/vector_rosbot_control_project/scripts/check_environment.sh --perception
+```
+
+相机与识别节点在 launch 启动后立即订阅 RGB、配准深度及 CameraInfo，并在整个
+导航过程中持续推理，不再按航点开关。RViz 已经配置好 YOLO 可视化：`YOLO Objects`
+显示 `/vector/perception/markers`，`YOLO Detections (debug)` 显示
+`/vector/perception/debug_markers`，`YOLO Debug Image` 显示带框的
+`/vector/perception/debug_image`。识别候选依次通过置信度、框尺寸、有效深度、
+支撑面凸起量和 `map` 真实高度五级过滤：`maximum_depth: 1.45` 只保留车前目标
+桌面的范围；桌面在 0.78 m，因此真实高度低于 0.70 m 的桌腿、桌腿空隙候选和高于
+1.20 m 的背景候选都会被丢弃。计数器需连续 3 次观测，并在 `map` 平面内以 0.12 m
+合并同一物体，避免跨帧和相邻航点重复计数。
+
+运行时可检查：
+
+```bash
+ros2 topic echo /vector/navigation/sequence_status
+ros2 topic echo /vector/perception/counts
+ros2 topic echo /vector/perception/stable_objects
+```
 
 ## 技术栈选择
 
@@ -30,7 +72,7 @@ ros2 run vector_rosbot_navigation sequential_waypoint_navigator  --ros-args -p u
 | `vector_rosbot_base_control` | `cmd_vel` 限速、超时停车、安全运动示例 | 可运行 |
 | `vector_rosbot_mapping` | SLAM 入口、地图和命名区域 | 初始配置与区域服务 |
 | `vector_rosbot_navigation` | RViz 点选目标、AMCL 定位、costmap 避障、房间名目标 | DWB + Gazebo 实时小障碍扫描已配置，见[使用说明](vector_rosbot_navigation/README.md) |
-| `vector_rosbot_perception` | 相机入口、假检测、去重计数、RViz Marker | 可运行的联调骨架 |
+| `vector_rosbot_perception` | RGB-D YOLO、三维定位、多帧确认、去重计数、RViz Marker | 仿真实时链路可运行；比赛精度取决于自训练权重 |
 | `vector_rosbot_manipulation` | 机械臂轨迹示例、抓放 action | 安全示例与 mock server |
 | `vector_rosbot_task_manager` | 8 分钟比赛流程状态机 | dry-run 骨架 |
 | `vector_rosbot_diagnostics` | 话题与 TF 就绪检查 | 可运行 |

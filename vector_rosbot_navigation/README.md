@@ -162,8 +162,9 @@ ros2 topic pub --once /vector/navigation/request_region std_msgs/msg/String \
 
 `sequential_waypoint_navigator` 按 `config/navigation.yaml` 中的 `route` 顺序，
 逐个向 Nav2 的 `/navigate_to_pose` action 发送 `regions.yaml` 中的位姿。只有当前
-目标返回成功并等待至少 5 秒后才会发送下一个目标；失败或拒绝时停止序列，不会
-跳过失败点。当前不执行任何到点任务。
+目标返回成功后才开启相机识别；识别服务确认开启后等待至少 5 秒，随后关闭相机，
+服务确认关闭后才发送下一个目标。导航、开启或关闭任一步失败都会停止序列，并
+尽力关闭相机，不会跳过失败点。
 
 为防止普通导航启动时机器人意外运动，此功能默认关闭。确认仿真和定位已经就绪后
 显式启动：
@@ -180,3 +181,10 @@ ros2 topic echo /vector/navigation/sequence_status
 ```
 
 状态依次为 `ready`、`started`、`arrived`，完成全部五点后为 `complete`。
+到点扫描期间还会依次发布 `camera_on` 和 `camera_off`。完整仿真、视觉和导航可用
+统一入口启动：
+
+```bash
+export VECTOR_YOLO_MODEL=/absolute/path/to/best.pt
+ros2 launch vector_rosbot_bringup waypoint_inspection.launch.py
+```

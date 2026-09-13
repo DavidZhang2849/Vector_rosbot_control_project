@@ -11,3 +11,16 @@ competition_manager:
     target_classes: ["apple", "bowl", "coke_can"]
     mock_stage_duration: 1.0
     deadline_seconds: 480.0
+
+answer_writer:
+  ros__parameters:
+    # Keep disabled during development.  The competition launch must explicitly
+    # enable it and provide a group number and an existing output directory.
+    write_enabled: false
+    group_number: 0
+    output_directory: ""
+    # Set true only after the team has independently verified map alignment.
+    map_aligned_to_gazebo: false
+    status_topic: /vector/competition/status
+    objects_topic: /vector/perception/stable_objects
+    corners_topic: /vector/perception/corner_observations
