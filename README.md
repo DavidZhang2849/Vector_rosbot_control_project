@@ -14,7 +14,8 @@ YOLO 识别全程保持开启，使用团队权重 `best.pt` 持续检测有效�
 
 ```bash
 source ~/husarion_rosbot_ws/install/setup.bash
-ros2 launch vector_rosbot_bringup waypoint_inspection.launch.py
+ros2 launch vector_rosbot_bringup waypoint_inspection.launch.py \
+  gz_world:=/home/steno/wpr_ros2_ws/src/wpr_simulation_ros2/worlds/example.world
 ```
 
 该 launch **不会**自动开始巡检，会一直等待操作员。等 Gazebo、Nav2 和 RViz 就绪

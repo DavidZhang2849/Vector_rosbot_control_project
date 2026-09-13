@@ -58,6 +58,10 @@ def test_tabletop_object_height_is_accepted():
     assert height_rejection_reason(0.82, 0.70, 1.30) is None
 
 
+def test_tall_bottle_map_height_is_accepted_by_relaxed_window():
+    assert height_rejection_reason(1.40, 0.70, 1.50) is None
+
+
 def test_below_table_detection_is_rejected_by_height():
     reason = height_rejection_reason(0.41, 0.70, 1.30)
     assert reason is not None
@@ -65,7 +69,7 @@ def test_below_table_detection_is_rejected_by_height():
 
 
 def test_height_above_the_window_is_rejected():
-    reason = height_rejection_reason(1.62, 0.70, 1.30)
+    reason = height_rejection_reason(1.62, 0.70, 1.50)
     assert reason is not None
     assert reason.startswith("height=")
 

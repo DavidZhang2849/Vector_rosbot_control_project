@@ -15,7 +15,13 @@ from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import CameraInfo, Image
 from std_srvs.srv import SetBool
 from tf2_geometry_msgs import do_transform_point
-from tf2_ros import Buffer, ConnectivityException, ExtrapolationException, LookupException, TransformListener
+from tf2_ros import (
+    Buffer,
+    ConnectivityException,
+    ExtrapolationException,
+    LookupException,
+    TransformListener,
+)
 from vector_rosbot_interfaces.msg import DetectedObject, DetectedObjectArray
 from visualization_msgs.msg import Marker, MarkerArray
 
@@ -29,6 +35,13 @@ from .depth_utils import (
 )
 from .detection_filters import bbox_geometry_rejection_reason, height_rejection_reason
 from .detector_backend import Detection2D, YoloDetectorBackend
+from .tabletop_filters import (
+    combined_support_rejection_reason,
+    depth_bimodality_rejection_reason,
+    support_ring_point_cloud,
+    target_up_in_source_frame,
+    validate_tabletop_candidate,
+)
 
 
 class RgbdYoloNode(Node):
@@ -53,6 +66,57 @@ class RgbdYoloNode(Node):
         )
         self.support_maximum_depth = float(
             self.get_parameter("support_maximum_depth").value
+        )
+        self.depth_bimodality_filter_enabled = bool(
+            self.get_parameter("depth_bimodality_filter_enabled").value
+        )
+        self.bimodality_ring_scale = float(
+            self.get_parameter("bimodality_ring_scale").value
+        )
+        self.bimodality_minimum_pixels = int(
+            self.get_parameter("bimodality_minimum_pixels").value
+        )
+        self.bimodality_minimum_separation = float(
+            self.get_parameter("bimodality_minimum_separation").value
+        )
+        self.bimodality_minimum_cluster_fraction = float(
+            self.get_parameter("bimodality_minimum_cluster_fraction").value
+        )
+        self.bimodality_hull_margin = float(
+            self.get_parameter("bimodality_hull_margin").value
+        )
+        self.table_plane_filter_enabled = bool(
+            self.get_parameter("table_plane_filter_enabled").value
+        )
+        self.table_plane_ring_scale = float(
+            self.get_parameter("table_plane_ring_scale").value
+        )
+        self.table_plane_sample_step = int(
+            self.get_parameter("table_plane_sample_step").value
+        )
+        self.table_plane_distance_threshold = float(
+            self.get_parameter("table_plane_distance_threshold").value
+        )
+        self.table_plane_maximum_tilt_degrees = float(
+            self.get_parameter("table_plane_maximum_tilt_degrees").value
+        )
+        self.table_plane_minimum_inliers = int(
+            self.get_parameter("table_plane_minimum_inliers").value
+        )
+        self.table_plane_minimum_inlier_ratio = float(
+            self.get_parameter("table_plane_minimum_inlier_ratio").value
+        )
+        self.minimum_height_above_table = float(
+            self.get_parameter("minimum_height_above_table").value
+        )
+        self.maximum_height_above_table = float(
+            self.get_parameter("maximum_height_above_table").value
+        )
+        self.table_hull_minimum_area = float(
+            self.get_parameter("table_hull_minimum_area").value
+        )
+        self.table_hull_margin = float(
+            self.get_parameter("table_hull_margin").value
         )
         self.geometry_filter_enabled = bool(self.get_parameter("geometry_filter_enabled").value)
         self.maximum_box_area_ratio = float(
@@ -133,7 +197,11 @@ class RgbdYoloNode(Node):
         self.info_sub = None
         if self._enabled.is_set():
             self._start_camera_subscriptions()
-        self._worker = threading.Thread(target=self._run_worker, name="rgbd_yolo_worker", daemon=True)
+        self._worker = threading.Thread(
+            target=self._run_worker,
+            name="rgbd_yolo_worker",
+            daemon=True,
+        )
         self._worker.start()
         self._health_timer = self.create_timer(5.0, self._report_input_health)
         height_text = (
@@ -158,7 +226,10 @@ class RgbdYoloNode(Node):
         self.declare_parameter("confidence_threshold", 0.65)
         self.declare_parameter("target_classes", ["apple", "banana", "bowl"])
         self.declare_parameter("rgb_topic", "/overhead_camera/color/image_raw")
-        self.declare_parameter("aligned_depth_topic", "/overhead_camera/aligned_depth_to_color/image_raw")
+        self.declare_parameter(
+            "aligned_depth_topic",
+            "/overhead_camera/aligned_depth_to_color/image_raw",
+        )
         self.declare_parameter("camera_info_topic", "/overhead_camera/color/camera_info")
         self.declare_parameter("output_topic", "/vector/perception/detections_3d")
         self.declare_parameter("debug_image_topic", "/vector/perception/debug_image")
@@ -173,13 +244,30 @@ class RgbdYoloNode(Node):
         self.declare_parameter("minimum_support_pixels", 50)
         self.declare_parameter("support_minimum_depth", 0.20)
         self.declare_parameter("support_maximum_depth", 3.00)
+        self.declare_parameter("depth_bimodality_filter_enabled", True)
+        self.declare_parameter("bimodality_ring_scale", 1.80)
+        self.declare_parameter("bimodality_minimum_pixels", 80)
+        self.declare_parameter("bimodality_minimum_separation", 0.10)
+        self.declare_parameter("bimodality_minimum_cluster_fraction", 0.20)
+        self.declare_parameter("bimodality_hull_margin", 0.020)
+        self.declare_parameter("table_plane_filter_enabled", True)
+        self.declare_parameter("table_plane_ring_scale", 2.00)
+        self.declare_parameter("table_plane_sample_step", 2)
+        self.declare_parameter("table_plane_distance_threshold", 0.015)
+        self.declare_parameter("table_plane_maximum_tilt_degrees", 20.0)
+        self.declare_parameter("table_plane_minimum_inliers", 50)
+        self.declare_parameter("table_plane_minimum_inlier_ratio", 0.45)
+        self.declare_parameter("minimum_height_above_table", 0.015)
+        self.declare_parameter("maximum_height_above_table", 0.65)
+        self.declare_parameter("table_hull_minimum_area", 0.002)
+        self.declare_parameter("table_hull_margin", 0.005)
         self.declare_parameter("geometry_filter_enabled", True)
         self.declare_parameter("maximum_box_area_ratio", 0.08)
         self.declare_parameter("maximum_box_width_ratio", 0.45)
         self.declare_parameter("maximum_box_height_ratio", 0.65)
         self.declare_parameter("object_height_filter_enabled", True)
         self.declare_parameter("minimum_object_height", 0.70)
-        self.declare_parameter("maximum_object_height", 1.30)
+        self.declare_parameter("maximum_object_height", 1.50)
         self.declare_parameter("sync_slop", 0.08)
         self.declare_parameter("inference_rate", 2.0)
         self.declare_parameter("enabled_on_start", False)
@@ -327,7 +415,8 @@ class RgbdYoloNode(Node):
                     self.get_logger().info(
                         f"First enabled RGB-D inference completed in {elapsed:.2f} s."
                     )
-            except Exception as error:  # Keep one bad image or model result from killing the worker.
+            # Keep one bad image or model result from killing the worker.
+            except Exception as error:
                 self.get_logger().error(f"RGB-D YOLO worker dropped frame: {error}")
             last_inference = time.monotonic()
 
@@ -345,7 +434,10 @@ class RgbdYoloNode(Node):
             )
             return
         if not rgb_msg.header.frame_id:
-            self.get_logger().warning("RGB image has no frame_id; dropping frame.", throttle_duration_sec=5.0)
+            self.get_logger().warning(
+                "RGB image has no frame_id; dropping frame.",
+                throttle_duration_sec=5.0,
+            )
             return
         try:
             fx, fy, cx, cy = intrinsics_from_camera_info(info_msg.k, info_msg.p)
@@ -407,13 +499,41 @@ class RgbdYoloNode(Node):
             if depth is None:
                 self._draw_detection(debug_image, detection, "no valid depth", (0, 0, 255))
                 continue
+            bimodality_reason = None
+            if self.depth_bimodality_filter_enabled:
+                bimodality_reason = depth_bimodality_rejection_reason(
+                    depth_image,
+                    depth_msg.encoding,
+                    bounds,
+                    self.support_minimum_depth,
+                    self.support_maximum_depth,
+                    self.bimodality_ring_scale,
+                    self.bimodality_minimum_pixels,
+                    self.bimodality_minimum_separation,
+                    self.bimodality_minimum_cluster_fraction,
+                )
+                # A bimodal ring marks a candidate as crossing a depth edge.
+                # When plane validation is available, let its tabletop hull
+                # decide so a real object close to an edge is not discarded
+                # solely because background is visible outside the table.
+                if (
+                    bimodality_reason is not None
+                    and not self.table_plane_filter_enabled
+                ):
+                    self._draw_detection(
+                        debug_image,
+                        detection,
+                        f"depth-edge rejected; {bimodality_reason}",
+                        (0, 165, 255),
+                    )
+                    continue
             clearance = None
             if self.surface_filter_enabled:
                 # The support ring must look past the scanned tabletop (the
                 # surface right behind the object and the room behind the table
                 # edge), so it uses its own window instead of the detection
-                # window. Reusing minimum_depth/maximum_depth here collapses the
-                # clearance of real objects to ~0.00 m and rejects them.
+                # window. The raw clearance is only a risk hint when the more
+                # reliable table-plane/hull validation is enabled.
                 clearance = surface_clearance_for_bbox(
                     depth_image,
                     depth_msg.encoding,
@@ -424,17 +544,20 @@ class RgbdYoloNode(Node):
                     self.support_ring_scale,
                     self.minimum_support_pixels,
                 )
-                if (
-                    clearance is not None
-                    and clearance < self.minimum_surface_clearance
-                ):
-                    self._draw_detection(
-                        debug_image,
-                        detection,
-                        f"surface rejected; clearance={clearance:.3f}m",
-                        (0, 165, 255),
+                if not self.table_plane_filter_enabled:
+                    surface_reason = combined_support_rejection_reason(
+                        clearance,
+                        self.minimum_surface_clearance,
+                        False,
                     )
-                    continue
+                    if surface_reason is not None:
+                        self._draw_detection(
+                            debug_image,
+                            detection,
+                            f"surface rejected; {surface_reason}",
+                            (0, 165, 255),
+                        )
+                        continue
             u = (bounds[0] + bounds[2]) / 2.0
             v = (bounds[1] + bounds[3]) / 2.0
             try:
@@ -443,19 +566,90 @@ class RgbdYoloNode(Node):
                 point.header = rgb_msg.header
                 point.point.x, point.point.y, point.point.z = x, y, z
                 transform = self.tf_buffer.lookup_transform(
-                    self.target_frame, rgb_msg.header.frame_id.lstrip("/"), rgb_msg.header.stamp
+                    self.target_frame,
+                    rgb_msg.header.frame_id.lstrip("/"),
+                    rgb_msg.header.stamp,
                 )
                 transformed = do_transform_point(point, transform)
             except (LookupException, ConnectivityException, ExtrapolationException) as error:
                 self.get_logger().warning(
-                    f"TF {rgb_msg.header.frame_id} -> {self.target_frame} unavailable at image stamp: {error}",
+                    f"TF {rgb_msg.header.frame_id} -> {self.target_frame} "
+                    f"unavailable at image stamp: {error}",
                     throttle_duration_sec=5.0,
                 )
-                self._draw_detection(debug_image, detection, f"TF failed; z={depth:.2f}m", (0, 165, 255))
+                self._draw_detection(
+                    debug_image,
+                    detection,
+                    f"TF failed; z={depth:.2f}m",
+                    (0, 165, 255),
+                )
                 continue
             except ValueError as error:
                 self._draw_detection(debug_image, detection, str(error), (0, 0, 255))
                 continue
+
+            plane_height = None
+            if self.table_plane_filter_enabled:
+                support_points = support_ring_point_cloud(
+                    depth_image,
+                    depth_msg.encoding,
+                    bounds,
+                    self.support_minimum_depth,
+                    self.support_maximum_depth,
+                    self.table_plane_ring_scale,
+                    self.table_plane_sample_step,
+                    fx,
+                    fy,
+                    cx,
+                    cy,
+                )
+                rotation = transform.transform.rotation
+                try:
+                    expected_up = target_up_in_source_frame(
+                        (rotation.x, rotation.y, rotation.z, rotation.w)
+                    )
+                except ValueError as error:
+                    self._draw_detection(
+                        debug_image,
+                        detection,
+                        f"table rejected; {error}",
+                        (0, 165, 255),
+                    )
+                    continue
+                hull_margin = self.table_hull_margin
+                if bimodality_reason is not None:
+                    hull_margin = max(hull_margin, self.bimodality_hull_margin)
+                table_result = validate_tabletop_candidate(
+                    support_points,
+                    (x, y, z),
+                    expected_up,
+                    self.table_plane_distance_threshold,
+                    self.table_plane_maximum_tilt_degrees,
+                    self.table_plane_minimum_inliers,
+                    self.table_plane_minimum_inlier_ratio,
+                    self.minimum_height_above_table,
+                    self.maximum_height_above_table,
+                    self.table_hull_minimum_area,
+                    hull_margin,
+                )
+                support_reason = combined_support_rejection_reason(
+                    clearance,
+                    self.minimum_surface_clearance,
+                    True,
+                    table_result,
+                )
+                if support_reason is not None:
+                    edge_text = ""
+                    if bimodality_reason is not None:
+                        edge_text = f"depth edge {bimodality_reason}; "
+                    self._draw_detection(
+                        debug_image,
+                        detection,
+                        f"table rejected; {edge_text}{support_reason}",
+                        (0, 165, 255),
+                    )
+                    continue
+                plane_height = table_result.object_height
 
             # Real-coordinate gate: an object that only ever appears on a
             # tabletop cannot sit under the table. Table legs and the gap
@@ -494,10 +688,17 @@ class RgbdYoloNode(Node):
             clearance_text = ""
             if clearance is not None:
                 clearance_text = f" clearance={clearance:.3f}m"
+                if clearance < self.minimum_surface_clearance:
+                    clearance_text += " plane-pass"
+            plane_text = ""
+            if plane_height is not None:
+                plane_text = f" table_h={plane_height:.3f}m"
+            if bimodality_reason is not None:
+                plane_text += " edge-checked"
             self._draw_detection(
                 debug_image,
                 detection,
-                f"z={depth:.2f}m{clearance_text} "
+                f"z={depth:.2f}m{clearance_text}{plane_text} "
                 f"{self.target_frame}=({transformed.point.x:.2f}, "
                 f"{transformed.point.y:.2f}, {transformed.point.z:.2f})",
                 (0, 220, 0),
@@ -510,12 +711,26 @@ class RgbdYoloNode(Node):
         self.debug_publisher.publish(debug_msg)
 
     @staticmethod
-    def _draw_detection(image: Any, detection: Detection2D, suffix: str, color: tuple[int, int, int]) -> None:
+    def _draw_detection(
+        image: Any,
+        detection: Detection2D,
+        suffix: str,
+        color: tuple[int, int, int],
+    ) -> None:
         start = (max(0, int(detection.xmin)), max(0, int(detection.ymin)))
         end = (max(0, int(detection.xmax)), max(0, int(detection.ymax)))
         cv2.rectangle(image, start, end, color, 2)
         text = f"{detection.class_name} {detection.confidence:.2f} {suffix}"
-        cv2.putText(image, text, (start[0], max(16, start[1] - 6)), cv2.FONT_HERSHEY_SIMPLEX, 0.42, color, 1, cv2.LINE_AA)
+        cv2.putText(
+            image,
+            text,
+            (start[0], max(16, start[1] - 6)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.42,
+            color,
+            1,
+            cv2.LINE_AA,
+        )
 
     def _make_markers(self, detected: DetectedObject, stamp: Any, index: int) -> list[Marker]:
         base_id = index * 2

@@ -53,10 +53,11 @@ export VECTOR_YOLO_MODEL=/absolute/path/to/best.pt
 ros2 launch vector_rosbot_bringup waypoint_inspection.launch.py
 ```
 
-`yolo_tf_debug.yaml` 默认使用 0.28–1.50 m 有效深度、局部支撑面凸起量和检测框
-几何尺寸三级规则过滤 YOLO 候选。`object_counter` 只跟踪置信度大于等于 0.60
-的候选，并要求同类目标在 `map` 平面 0.12 m 范围内累计观测至少 3 帧后才进入
-稳定计数。相机门控服务为 `/vector/perception/set_enabled`。
+`yolo_tf_debug.yaml` 默认使用 0.35–1.80 m 有效深度、检测框几何尺寸、支撑环
+深度双峰、局部桌面平面/凸包、支撑面凸起量和地图高度过滤 YOLO 候选。
+`object_counter` 只跟踪置信度大于等于 0.65 的候选，并要求同类目标在 `map`
+平面 0.12 m 范围内累计观测至少 5 帧后才进入稳定计数。相机门控服务为
+`/vector/perception/set_enabled`。
 
 当前低误检与自动评测阶段的独立实施提示词位于
 `../docs/perception_phase_a_prompt.md`。
@@ -788,17 +789,17 @@ vector_rosbot_perception/tools/evaluate_gazebo_perception.py \
    pose 完全一致；没有深度或没有该时间点 TF 的框只出现在 debug image，不会发布
    假坐标。
 
-   默认启用置信度、检测框几何尺寸、中心 ROI 有效深度、局部支撑面凸起量和
-   真实坐标高度五级过滤。YOLO 输出框必须依次通过置信度、框尺寸、有效深度和
-   支撑面凸起量检查，才会进行三维投影和 TF 转换；转换后的 `map` 高度还要落在
-   允许窗口内。超出距离范围、没有有效深度、与局部支撑面高度差不足、真实高度
-   低于桌面或缺少对应时间点 TF 的候选都不会发布。参数位于
-   `config/yolo_tf_debug.yaml`：
+   默认启用置信度、检测框几何尺寸、中心 ROI 有效深度、支撑环深度双峰、局部
+   支撑面凸起量、桌面平面/凸包和真实坐标高度过滤。支撑环出现两个占比足够且
+   间距超过阈值的深度层时标记为跨桌沿高风险候选，并提高后续凸包内缩要求；
+   随后用相机姿态提供的重力方向约束 RANSAC 桌面拟合，候选必须高于桌面并投影
+   在可见桌面凸包内部。无法建立可靠桌面平面的候选也会拒绝，不再把缺少支撑
+   证据当作有效目标。
 
    ```yaml
    confidence_threshold: 0.65
    minimum_depth: 0.35
-   maximum_depth: 1.45
+   maximum_depth: 1.80
    roi_scale: 0.50
    surface_filter_enabled: true
    minimum_surface_clearance: 0.02
@@ -806,26 +807,48 @@ vector_rosbot_perception/tools/evaluate_gazebo_perception.py \
    minimum_support_pixels: 50
    support_minimum_depth: 0.20
    support_maximum_depth: 3.00
+   depth_bimodality_filter_enabled: true
+   bimodality_ring_scale: 1.80
+   bimodality_minimum_separation: 0.10
+   bimodality_minimum_cluster_fraction: 0.20
+   bimodality_hull_margin: 0.020
+   table_plane_filter_enabled: true
+   table_plane_ring_scale: 2.00
+   table_plane_distance_threshold: 0.015
+   table_plane_maximum_tilt_degrees: 20.0
+   table_plane_minimum_inlier_ratio: 0.45
+   minimum_height_above_table: 0.015
+   maximum_height_above_table: 0.65
+   table_hull_margin: 0.005
    geometry_filter_enabled: true
    maximum_box_area_ratio: 0.06
    maximum_box_width_ratio: 0.35
    maximum_box_height_ratio: 0.55
    object_height_filter_enabled: true
    minimum_object_height: 0.70
-   maximum_object_height: 1.20
+   maximum_object_height: 1.50
    ```
 
-   支撑面凸起量使用独立的 `support_minimum_depth`/`support_maximum_depth` 窗口，
-   不能复用检测窗口：检测窗口收紧到 0.35–1.45 m 后，支撑环里只剩桌面本身，
-   真目标的凸起量会从 0.057–0.138 m 塌缩到 0.001–0.007 m，反而被
-   `minimum_surface_clearance` 全部丢弃。支撑环必须能看到物体正后方的桌面和
-   桌沿以外的背景，检测窗口才负责“只保留车前目标桌面的候选”。
+   `surface clearance` 低于门限时只记录风险，不再立即删除候选。启用
+   `table_plane_filter_enabled` 后，候选会继续执行 TF、RANSAC 桌面拟合和凸包
+   检查；平面高度及凸包有效时允许发布，只有桌面检查也失败时才最终拒绝。关闭
+   桌面平面过滤时，旧的 surface 硬拒绝仍作为安全兜底生效。
+
+   支撑面和桌面拟合使用独立的 `support_minimum_depth`/`support_maximum_depth`
+   窗口，不能复用检测窗口。深度双峰检查只分析检测框外的支撑环，因此真实物体
+   与桌面的高度差不会被误判为双峰；桌沿两侧的近桌面和远背景则会形成两个显著
+   深度簇。双峰候选不会仅凭双峰直接删除，而是把凸包内缩要求提高到 0.02 m；
+   这样桌沿附近但确实受到桌面支撑的物体仍可保留，桌沿后方矩形则因落在凸包外
+   被拒绝。调试图使用橙框显示 `depth-edge rejected` 或 `table rejected` 及具体
+   深度间距、平面内点率、高度或凸包失败原因。
 
    高度窗口按 `example.world` 的桌面标定：桌面在 0.78 m，比赛物体只会出现在
    桌面上方，因此 `map` 高度低于 0.70 m 的候选（桌腿、桌腿之间的空隙、透过
-   空隙看到的远背景和地面）直接丢弃，高于 1.20 m 的候选（桌面上方的墙面和
-   背景）同样丢弃。阈值是世界相关的：换正式 world 前用真值重新测量桌面高度，
-   并把 `minimum_object_height` 设为桌面高度减去约 0.08 m 的安全余量。
+   空隙看到的远背景和地面）直接丢弃。局部桌面上方高度上限放宽为 0.65 m，地图
+   绝对高度上限同步放宽为 1.50 m，以保留约 3–4 个苹果高度的瓶装物体；两项上限
+   必须成对调整，避免通过局部平面后又被绝对高度窗口删除。阈值是世界相关的：
+   换正式 world 前用真值重新测量桌面高度，并把 `minimum_object_height` 设为桌面
+   高度减去约 0.08 m 的安全余量。
 
 7. `perception.launch.py` 保留旧 mock 演示。`use_mock:=true` 与
    `use_yolo:=true` 互斥，避免两个节点同时发布 `/vector/perception/detections_3d`；

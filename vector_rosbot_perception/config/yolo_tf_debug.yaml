@@ -42,16 +42,18 @@ rgbd_yolo_node:
     # 0.28 m floor only admitted robot/arm self-views.
     minimum_depth: 0.35
     # Only accept objects on the table directly in front of the robot. At the
-    # scan poses the scanned tabletop spans ~0.9-1.45 m from the camera and the
-    # next table starts beyond 2.3 m, so 1.45 m keeps the whole target table
+    # scan poses the scanned tabletop spans ~0.9-1.8 m from the camera and the
+    # next table starts beyond 2.3 m, so 1.8 m keeps the whole target table
     # (including its far edge) while cutting every neighbouring-table and
     # background candidate that survived the confidence gate.
-    maximum_depth: 1.45
+    maximum_depth: 1.80
     roi_scale: 0.50
-    # Reject flat-table candidates with insufficient local surface clearance.
+    # Treat insufficient local surface clearance as a risk hint. With the table
+    # plane filter enabled it is not a final rejection: a valid RANSAC plane,
+    # positive object height and in-hull projection override this noisy signal.
     # The support ring has its own depth window: it must see the table surface
     # right behind the object *and* the room behind the table edge. Reusing the
-    # detection window (0.35-1.45 m) collapses the clearance of real objects to
+    # detection window (0.35-1.80 m) collapses the clearance of real objects to
     # 0.001-0.007 m and silently drops them, which is why this is separate.
     surface_filter_enabled: true
     minimum_surface_clearance: 0.02
@@ -59,6 +61,35 @@ rgbd_yolo_node:
     minimum_support_pixels: 50
     support_minimum_depth: 0.20
     support_maximum_depth: 3.00
+    # A table edge splits the support ring into substantial near-table and
+    # far-background depth layers. The detection interior is excluded so an
+    # actual object standing above one continuous tabletop is not rejected.
+    depth_bimodality_filter_enabled: true
+    bimodality_ring_scale: 1.80
+    bimodality_minimum_pixels: 80
+    bimodality_minimum_separation: 0.10
+    bimodality_minimum_cluster_fraction: 0.20
+    # Bimodal candidates are accepted only when the fitted table surrounds the
+    # projected target by this stricter inward margin. This preserves genuine
+    # near-edge objects while rejecting rectangles behind the visible edge.
+    bimodality_hull_margin: 0.020
+    # Fit a gravity-constrained local tabletop plane with RANSAC. A candidate
+    # must protrude above that plane and project inside its visible convex hull.
+    # Unlike the old support median, failure to establish a tabletop rejects
+    # the candidate instead of admitting an unsupported background rectangle.
+    table_plane_filter_enabled: true
+    table_plane_ring_scale: 2.00
+    table_plane_sample_step: 2
+    table_plane_distance_threshold: 0.015
+    table_plane_maximum_tilt_degrees: 20.0
+    table_plane_minimum_inliers: 50
+    table_plane_minimum_inlier_ratio: 0.45
+    minimum_height_above_table: 0.015
+    # Preserve tall bottles/containers (roughly 3-4 apple heights) while still
+    # rejecting implausibly high background points above the local tabletop.
+    maximum_height_above_table: 0.65
+    table_hull_minimum_area: 0.002
+    table_hull_margin: 0.005
     # Reject table-edge/background boxes spanning an implausibly large region.
     # Measured table/leg-gap boxes reach 8-10% of the frame, while real objects
     # stay at or below ~5% even in a close-up (0.6 m pitcher/bowl). Width and
@@ -76,7 +107,9 @@ rgbd_yolo_node:
     # 2D box, depth and support ring all look valid.
     object_height_filter_enabled: true
     minimum_object_height: 0.70
-    maximum_object_height: 1.20
+    # This absolute map-frame ceiling must remain above the local plane ceiling
+    # plus the ~0.78 m tabletop, otherwise it would reject the same tall object.
+    maximum_object_height: 1.50
     sync_slop: 0.08
     inference_rate: 2.0
     # enabled_on_start and enable_service are supplied by the launch file.
