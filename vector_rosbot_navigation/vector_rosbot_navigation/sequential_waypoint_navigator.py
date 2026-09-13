@@ -1,4 +1,10 @@
-"""Navigate through verified named poses, dwelling between Nav2 goals."""
+"""Navigate through verified named poses, dwelling between Nav2 goals.
+
+The five-waypoint inspection keeps the RGB-D camera and the YOLO detector
+enabled for the whole run, so by default this node never touches the
+``/vector/perception/set_enabled`` gate. Set ``manage_camera:=true`` to restore
+the old per-waypoint open/close behaviour.
+"""
 
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
@@ -7,10 +13,13 @@ import rclpy
 import yaml
 from action_msgs.msg import GoalStatus
 from ament_index_python.packages import get_package_share_directory
+from lifecycle_msgs.msg import State
+from lifecycle_msgs.srv import GetState
 from nav2_msgs.action import NavigateToPose
 from rclpy.action import ActionClient
 from rclpy.node import Node
 from std_msgs.msg import String
+from std_srvs.srv import SetBool
 
 
 DEFAULT_ROUTE = [
@@ -79,12 +88,14 @@ class SequentialWaypointNavigator(Node):
     WAITING_FOR_NAV2 = "waiting_for_nav2"
     SENDING = "sending"
     NAVIGATING = "navigating"
+    ENABLING_CAMERA = "enabling_camera"
     DWELLING = "dwelling"
+    DISABLING_CAMERA = "disabling_camera"
     COMPLETE = "complete"
     ERROR = "error"
 
-    def __init__(self) -> None:
-        super().__init__("sequential_waypoint_navigator")
+    def __init__(self, **kwargs) -> None:
+        super().__init__("sequential_waypoint_navigator", **kwargs)
 
         self.declare_parameter("regions_file", "")
         self.declare_parameter("route", DEFAULT_ROUTE)
@@ -93,6 +104,16 @@ class SequentialWaypointNavigator(Node):
         self.declare_parameter(
             "status_topic", "/vector/navigation/sequence_status"
         )
+        self.declare_parameter(
+            "perception_enable_service", "/vector/perception/set_enabled"
+        )
+        # Continuous inspection keeps recognition on, so default to leaving the
+        # camera gate alone. manage_camera:=true restores per-waypoint gating.
+        self.declare_parameter("manage_camera", False)
+        # A discovered action server is not necessarily an active one: sending
+        # the first goal while Nav2 is still configuring gets it rejected.
+        self.declare_parameter("nav2_state_service", "/bt_navigator/get_state")
+        self.declare_parameter("maximum_goal_retries", 5)
 
         configured_path = str(self.get_parameter("regions_file").value)
         if configured_path:
@@ -108,6 +129,10 @@ class SequentialWaypointNavigator(Node):
         self.wait_seconds = max(
             5.0, float(self.get_parameter("wait_seconds").value)
         )
+        self.manage_camera = bool(self.get_parameter("manage_camera").value)
+        self.maximum_goal_retries = max(
+            0, int(self.get_parameter("maximum_goal_retries").value)
+        )
         self.status_publisher = self.create_publisher(
             String, str(self.get_parameter("status_topic").value), 10
         )
@@ -116,6 +141,13 @@ class SequentialWaypointNavigator(Node):
             NavigateToPose,
             str(self.get_parameter("navigate_action").value),
         )
+        self.perception_client = self.create_client(
+            SetBool,
+            str(self.get_parameter("perception_enable_service").value),
+        )
+        self.nav2_state_client = self.create_client(
+            GetState, str(self.get_parameter("nav2_state_service").value)
+        )
 
         self.state = self.WAITING_FOR_NAV2
         self.current_index = 0
@@ -123,6 +155,9 @@ class SequentialWaypointNavigator(Node):
         self.arrived_at = None
         self.frame_id = ""
         self.regions: Dict[str, Dict[str, Any]] = {}
+        self.goal_retries = 0
+        self._nav2_active = False
+        self._nav2_state_pending = False
 
         try:
             self.frame_id, self.regions = load_verified_route(
@@ -139,11 +174,51 @@ class SequentialWaypointNavigator(Node):
             self._publish_status("ready", self.route[0])
 
         self.timer = self.create_timer(0.1, self._tick)
+        self.state_timer = self.create_timer(0.5, self._poll_nav2_state)
+
+    def _poll_nav2_state(self) -> None:
+        """Track whether the Nav2 bt_navigator lifecycle node is ACTIVE."""
+        if self._nav2_state_pending:
+            return
+        if not self.nav2_state_client.service_is_ready():
+            self._nav2_active = False
+            return
+        self._nav2_state_pending = True
+        future = self.nav2_state_client.call_async(GetState.Request())
+        future.add_done_callback(self._nav2_state_response)
+
+    def _nav2_state_response(self, future) -> None:
+        self._nav2_state_pending = False
+        try:
+            response = future.result()
+        except Exception:  # transport failure: re-check on the next poll
+            self._nav2_active = False
+            return
+        self._nav2_active = (
+            response.current_state.id == State.PRIMARY_STATE_ACTIVE
+        )
 
     def _tick(self) -> None:
         if self.state == self.WAITING_FOR_NAV2:
-            if self.client.server_is_ready():
-                self._send_current_goal()
+            if not self.client.server_is_ready():
+                self.get_logger().info(
+                    "Waiting for the Nav2 navigate_to_pose action server.",
+                    throttle_duration_sec=5.0,
+                )
+                return
+            if self.manage_camera and not self.perception_client.service_is_ready():
+                self.get_logger().info(
+                    "Waiting for the camera recognition enable service.",
+                    throttle_duration_sec=5.0,
+                )
+                return
+            if not self._nav2_active:
+                self.get_logger().info(
+                    "Waiting for the Nav2 bt_navigator to become active.",
+                    throttle_duration_sec=5.0,
+                )
+                return
+            self._send_current_goal()
             return
 
         if self.state != self.DWELLING or self.arrived_at is None:
@@ -151,17 +226,11 @@ class SequentialWaypointNavigator(Node):
 
         elapsed = (self.get_clock().now() - self.arrived_at).nanoseconds / 1e9
         if elapsed >= self.wait_seconds:
-            self.current_index += 1
-            self.arrived_at = None
-            if self.current_index >= len(self.route):
-                self.state = self.COMPLETE
-                self.get_logger().info("All route waypoints completed.")
-                self._publish_status("complete", self.route[-1])
+            if self.manage_camera:
+                self.state = self.DISABLING_CAMERA
+                self._set_camera(False, self._camera_disabled)
             else:
-                self._send_current_goal()
-        else:
-            # No waypoint task is run yet; keep waiting until five seconds pass.
-            return
+                self._advance()
 
     def _send_current_goal(self) -> None:
         name = self.route[self.current_index]
@@ -189,16 +258,32 @@ class SequentialWaypointNavigator(Node):
         future.add_done_callback(self._goal_response)
 
     def _goal_response(self, future) -> None:
+        name = self.route[self.current_index]
         try:
             goal_handle = future.result()
         except Exception as error:  # rclpy future surfaces transport failures here
-            self._fail(f"Failed to send '{self.route[self.current_index]}': {error}")
+            self._fail(f"Failed to send '{name}': {error}")
             return
 
         if not goal_handle.accepted:
-            self._fail(f"Nav2 rejected '{self.route[self.current_index]}'.")
+            if self.goal_retries < self.maximum_goal_retries:
+                # Nav2 can still be activating; wait for ACTIVE and try again.
+                self.goal_retries += 1
+                self.active_goal = None
+                self._nav2_active = False
+                self.state = self.WAITING_FOR_NAV2
+                self.get_logger().warning(
+                    f"Nav2 rejected '{name}'; retry "
+                    f"{self.goal_retries}/{self.maximum_goal_retries} once "
+                    "bt_navigator is active."
+                )
+                return
+            self._fail(
+                f"Nav2 rejected '{name}' {self.goal_retries + 1} times."
+            )
             return
 
+        self.goal_retries = 0
         self.active_goal = goal_handle
         self.state = self.NAVIGATING
         result_future = goal_handle.get_result_async()
@@ -219,16 +304,90 @@ class SequentialWaypointNavigator(Node):
             )
             return
 
+        self._publish_status("arrived", name)
+        if self.manage_camera:
+            self.state = self.ENABLING_CAMERA
+            self.get_logger().info(
+                f"Arrived at '{name}'; enabling camera recognition."
+            )
+            self._set_camera(True, self._camera_enabled)
+        else:
+            self.arrived_at = self.get_clock().now()
+            self.state = self.DWELLING
+            self.get_logger().info(
+                f"Arrived at '{name}'; recognition stays on. "
+                f"Observing for {self.wait_seconds:.1f} s."
+            )
+
+    def _advance(self) -> None:
+        name = self.route[self.current_index]
+        self.current_index += 1
+        self.arrived_at = None
+        if self.current_index >= len(self.route):
+            self.state = self.COMPLETE
+            self.get_logger().info("All route waypoints completed.")
+            self._publish_status("complete", name)
+        else:
+            self._send_current_goal()
+
+    def _set_camera(self, enabled: bool, callback) -> None:
+        request = SetBool.Request()
+        request.data = enabled
+        future = self.perception_client.call_async(request)
+        future.add_done_callback(callback)
+
+    def _camera_enabled(self, future) -> None:
+        name = self.route[self.current_index]
+        try:
+            response = future.result()
+        except Exception as error:
+            self._fail(f"Could not enable camera recognition at '{name}': {error}")
+            return
+        if not response.success:
+            self._fail(
+                f"Could not enable camera recognition at '{name}': {response.message}"
+            )
+            return
         self.arrived_at = self.get_clock().now()
         self.state = self.DWELLING
         self.get_logger().info(
-            f"Arrived at '{name}'; waiting {self.wait_seconds:.1f} s."
+            f"Camera on at '{name}'; recognising for {self.wait_seconds:.1f} s."
         )
-        self._publish_status("arrived", name)
+        self._publish_status("camera_on", name)
+
+    def _camera_disabled(self, future) -> None:
+        name = self.route[self.current_index]
+        try:
+            response = future.result()
+        except Exception as error:
+            self._fail(f"Could not disable camera recognition at '{name}': {error}")
+            return
+        if not response.success:
+            self._fail(
+                f"Could not disable camera recognition at '{name}': {response.message}"
+            )
+            return
+
+        self.get_logger().info(f"Camera off after scanning '{name}'.")
+        self._publish_status("camera_off", name)
+        self._advance()
 
     def _fail(self, detail: str) -> None:
+        camera_may_be_on = self.state in (
+            self.ENABLING_CAMERA,
+            self.DWELLING,
+            self.DISABLING_CAMERA,
+        )
         self.active_goal = None
         self.state = self.ERROR
+        if (
+            self.manage_camera
+            and camera_may_be_on
+            and self.perception_client.service_is_ready()
+        ):
+            request = SetBool.Request()
+            request.data = False
+            self.perception_client.call_async(request)
         self.get_logger().error(detail)
         self._publish_status("error", detail)
 

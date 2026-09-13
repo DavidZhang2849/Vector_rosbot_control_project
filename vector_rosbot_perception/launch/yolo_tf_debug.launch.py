@@ -4,7 +4,7 @@ from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, OpaqueFunction
 from launch.conditions import IfCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
-from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
+from launch.substitutions import EnvironmentVariable, LaunchConfiguration, PathJoinSubstitution
 from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
 from launch_ros.substitutions import FindPackageShare
@@ -19,11 +19,15 @@ def generate_launch_description() -> LaunchDescription:
     use_sim_time = LaunchConfiguration("use_sim_time")
     return LaunchDescription(
         [
-            DeclareLaunchArgument("model_path", default_value=""),
-            DeclareLaunchArgument("target_frame", default_value="base_link"),
+            DeclareLaunchArgument(
+                "model_path",
+                default_value=EnvironmentVariable("VECTOR_YOLO_MODEL", default_value=""),
+                description="Absolute YOLO .pt path; alternatively set VECTOR_YOLO_MODEL.",
+            ),
+            DeclareLaunchArgument("target_frame", default_value="map"),
             DeclareLaunchArgument("use_sim_time", default_value="true"),
             DeclareLaunchArgument("start_depth_registration", default_value="true"),
-            DeclareLaunchArgument("start_counter", default_value="false"),
+            DeclareLaunchArgument("start_counter", default_value="true"),
             IncludeLaunchDescription(
                 PythonLaunchDescriptionSource(
                     PathJoinSubstitution([package_share, "launch", "depth_registration.launch.py"])

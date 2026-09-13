@@ -49,6 +49,15 @@ def test_backproject_off_center_pixel_and_camera_info_fallback():
     assert intrinsics_from_camera_info([0.0] * 9, [400, 0, 320, 0, 0, 500, 240, 0, 0, 0, 1, 0]) == (400.0, 500.0, 320.0, 240.0)
 
 
+def test_depth_outside_configured_range_returns_none():
+    too_near = np.full((4, 4), 0.20, dtype=np.float32)
+    too_far = np.full((4, 4), 1.60, dtype=np.float32)
+    bbox = (0, 0, 4, 4)
+
+    assert median_depth_for_bbox(too_near, "32FC1", bbox, 0.28, 1.50, 1.0) is None
+    assert median_depth_for_bbox(too_far, "32FC1", bbox, 0.28, 1.50, 1.0) is None
+
+
 def test_surface_clearance_is_near_zero_for_flat_surface():
     depth = np.ones((20, 20), dtype=np.float32)
     clearance = surface_clearance_for_bbox(

@@ -1,5 +1,6 @@
 """ROS-independent guards for rejecting implausible 2D detections."""
 
+import math
 from typing import Sequence
 
 
@@ -37,4 +38,27 @@ def bbox_geometry_rejection_reason(
     for name, value, maximum in limits:
         if maximum > 0.0 and value > maximum:
             return f"{name}={value:.3f}>{maximum:.3f}"
+    return None
+
+
+def height_rejection_reason(
+    height: float, minimum_height: float, maximum_height: float
+) -> str | None:
+    """Explain why a target-frame detection height is implausible, if it is.
+
+    ``height`` is the ``z`` of the transformed detection point in the node's
+    target frame (metres above the map origin). Objects that the competition
+    places on a tabletop can never appear below the table surface, so a
+    detection whose real coordinate is under the table - a table leg, the gap
+    between two legs, the floor or the far background seen through that gap -
+    is rejected here even when its 2D box, depth and support ring all look
+    valid. A bound that is not positive disables that side of the window, so
+    ``maximum_height = 0.0`` keeps every detection above the lower bound.
+    """
+    if not math.isfinite(height):
+        return "height is not finite"
+    if minimum_height > 0.0 and height < minimum_height:
+        return f"height={height:.3f}<{minimum_height:.3f}"
+    if maximum_height > 0.0 and height > maximum_height:
+        return f"height={height:.3f}>{maximum_height:.3f}"
     return None

@@ -6,12 +6,14 @@ from typing import Any
 
 import cv2
 from cv_bridge import CvBridge
-import message_filters
 import rclpy
 from geometry_msgs.msg import PointStamped
+from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
+from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
-from rclpy.qos import qos_profile_sensor_data
+from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import CameraInfo, Image
+from std_srvs.srv import SetBool
 from tf2_geometry_msgs import do_transform_point
 from tf2_ros import Buffer, ConnectivityException, ExtrapolationException, LookupException, TransformListener
 from vector_rosbot_interfaces.msg import DetectedObject, DetectedObjectArray
@@ -25,7 +27,7 @@ from .depth_utils import (
     surface_clearance_for_bbox,
     validate_aligned_dimensions,
 )
-from .detection_filters import bbox_geometry_rejection_reason
+from .detection_filters import bbox_geometry_rejection_reason, height_rejection_reason
 from .detector_backend import Detection2D, YoloDetectorBackend
 
 
@@ -46,6 +48,12 @@ class RgbdYoloNode(Node):
         )
         self.support_ring_scale = float(self.get_parameter("support_ring_scale").value)
         self.minimum_support_pixels = int(self.get_parameter("minimum_support_pixels").value)
+        self.support_minimum_depth = float(
+            self.get_parameter("support_minimum_depth").value
+        )
+        self.support_maximum_depth = float(
+            self.get_parameter("support_maximum_depth").value
+        )
         self.geometry_filter_enabled = bool(self.get_parameter("geometry_filter_enabled").value)
         self.maximum_box_area_ratio = float(
             self.get_parameter("maximum_box_area_ratio").value
@@ -56,12 +64,30 @@ class RgbdYoloNode(Node):
         self.maximum_box_height_ratio = float(
             self.get_parameter("maximum_box_height_ratio").value
         )
+        self.object_height_filter_enabled = bool(
+            self.get_parameter("object_height_filter_enabled").value
+        )
+        self.minimum_object_height = float(
+            self.get_parameter("minimum_object_height").value
+        )
+        self.maximum_object_height = float(
+            self.get_parameter("maximum_object_height").value
+        )
         self.inference_period = 1.0 / max(0.01, float(self.get_parameter("inference_rate").value))
+        self._enabled = threading.Event()
+        if bool(self.get_parameter("enabled_on_start").value):
+            self._enabled.set()
         self._sequence = 0
         self._latest_lock = threading.Lock()
         self._latest: tuple[Image, Image, CameraInfo] | None = None
+        self._latest_rgb: Image | None = None
+        self._latest_depth: Image | None = None
+        self._latest_info: CameraInfo | None = None
         self._new_frame = threading.Event()
         self._stop_worker = threading.Event()
+        self._first_frame_logged = False
+        self._first_inference_logged = False
+        self._input_counts = {"rgb": 0, "depth": 0, "info": 0}
 
         self.detector = YoloDetectorBackend(
             model_path=str(self.get_parameter("model_path").value),
@@ -81,33 +107,55 @@ class RgbdYoloNode(Node):
         self.marker_publisher = self.create_publisher(
             MarkerArray, str(self.get_parameter("debug_marker_topic").value), 10
         )
+        self.enable_service = self.create_service(
+            SetBool,
+            str(self.get_parameter("enable_service").value),
+            self._set_enabled,
+        )
 
-        sync_queue_size = int(self.get_parameter("sync_queue_size").value)
-        sync_slop = float(self.get_parameter("sync_slop").value)
-        self.rgb_sub = message_filters.Subscriber(
-            self, Image, str(self.get_parameter("rgb_topic").value), qos_profile_sensor_data
+        self.sync_slop = max(0.0, float(self.get_parameter("sync_slop").value))
+        # The Gazebo bridge and depth registration publish RELIABLE. Matching
+        # that policy avoids large RGB/depth samples being silently starved by
+        # the default Fast DDS setup on this workstation.
+        self._camera_qos = QoSProfile(
+            history=HistoryPolicy.KEEP_LAST,
+            depth=1,
+            reliability=ReliabilityPolicy.RELIABLE,
         )
-        self.depth_sub = message_filters.Subscriber(
-            self, Image, str(self.get_parameter("aligned_depth_topic").value), qos_profile_sensor_data
-        )
-        self.info_sub = message_filters.Subscriber(
-            self, CameraInfo, str(self.get_parameter("camera_info_topic").value), qos_profile_sensor_data
-        )
-        self.sync = message_filters.ApproximateTimeSynchronizer(
-            [self.rgb_sub, self.depth_sub, self.info_sub], sync_queue_size, sync_slop
-        )
-        self.sync.registerCallback(self._on_synchronised_frame)
+        # Each high-rate input gets its own callback group. Large image
+        # deserialisation must not be starved by the much smaller CameraInfo
+        # stream. Subscriptions exist only while the camera gate is open.
+        self._rgb_callback_group = MutuallyExclusiveCallbackGroup()
+        self._depth_callback_group = MutuallyExclusiveCallbackGroup()
+        self._info_callback_group = MutuallyExclusiveCallbackGroup()
+        self.rgb_sub = None
+        self.depth_sub = None
+        self.info_sub = None
+        if self._enabled.is_set():
+            self._start_camera_subscriptions()
         self._worker = threading.Thread(target=self._run_worker, name="rgbd_yolo_worker", daemon=True)
         self._worker.start()
+        self._health_timer = self.create_timer(5.0, self._report_input_health)
+        height_text = (
+            f"{self.minimum_object_height:.2f}-{self.maximum_object_height:.2f} m"
+            if self.object_height_filter_enabled
+            else "off"
+        )
         self.get_logger().info(
-            f"RGB-D YOLO ready: target={self.target_frame}, rate<={1.0 / self.inference_period:.1f} Hz"
+            f"RGB-D YOLO ready: target={self.target_frame}, "
+            f"range={self.minimum_depth:.2f}-{self.maximum_depth:.2f} m, "
+            f"height={height_text}, "
+            f"rate<={1.0 / self.inference_period:.1f} Hz, "
+            f"camera={'on' if self._enabled.is_set() else 'off'}"
         )
 
     def _declare_parameters(self) -> None:
         self.declare_parameter("model_path", "")
         self.declare_parameter("device", "cpu")
         self.declare_parameter("image_size", 512)
-        self.declare_parameter("confidence_threshold", 0.50)
+        # Matches config/yolo_tf_debug.yaml; the tuning measured all table
+        # false positives at <= 0.60 and every real object at >= 0.95.
+        self.declare_parameter("confidence_threshold", 0.65)
         self.declare_parameter("target_classes", ["apple", "banana", "bowl"])
         self.declare_parameter("rgb_topic", "/overhead_camera/color/image_raw")
         self.declare_parameter("aligned_depth_topic", "/overhead_camera/aligned_depth_to_color/image_raw")
@@ -123,19 +171,137 @@ class RgbdYoloNode(Node):
         self.declare_parameter("minimum_surface_clearance", 0.015)
         self.declare_parameter("support_ring_scale", 1.35)
         self.declare_parameter("minimum_support_pixels", 50)
+        self.declare_parameter("support_minimum_depth", 0.20)
+        self.declare_parameter("support_maximum_depth", 3.00)
         self.declare_parameter("geometry_filter_enabled", True)
         self.declare_parameter("maximum_box_area_ratio", 0.08)
         self.declare_parameter("maximum_box_width_ratio", 0.45)
         self.declare_parameter("maximum_box_height_ratio", 0.65)
-        self.declare_parameter("sync_queue_size", 5)
+        self.declare_parameter("object_height_filter_enabled", True)
+        self.declare_parameter("minimum_object_height", 0.70)
+        self.declare_parameter("maximum_object_height", 1.30)
         self.declare_parameter("sync_slop", 0.08)
         self.declare_parameter("inference_rate", 2.0)
+        self.declare_parameter("enabled_on_start", False)
+        self.declare_parameter("enable_service", "/vector/perception/set_enabled")
 
-    def _on_synchronised_frame(self, rgb: Image, depth: Image, info: CameraInfo) -> None:
-        """Subscription callback intentionally does no conversion or inference."""
+    def _set_enabled(self, request: SetBool.Request, response: SetBool.Response):
+        """Gate image intake and inference; disabled is the safe/default state."""
+        requested = bool(request.data)
+        already_requested = self._enabled.is_set() == requested
+        if requested:
+            self._enabled.set()
+            if not already_requested:
+                self._start_camera_subscriptions()
+        else:
+            self._enabled.clear()
+            if not already_requested:
+                self._stop_camera_subscriptions()
+            with self._latest_lock:
+                self._latest = None
+                self._latest_rgb = None
+                self._latest_depth = None
+                self._latest_info = None
+                self._new_frame.clear()
+            delete_all = Marker()
+            delete_all.action = Marker.DELETEALL
+            self.marker_publisher.publish(MarkerArray(markers=[delete_all]))
+
+        response.success = True
+        state = "on" if requested else "off"
+        response.message = f"Camera recognition is {state}."
+        if not already_requested:
+            self.get_logger().info(response.message)
+        return response
+
+    def _start_camera_subscriptions(self) -> None:
+        """Subscribe lazily so the disabled state consumes no camera stream."""
+        self._first_frame_logged = False
+        self._first_inference_logged = False
+        self._input_counts = {"rgb": 0, "depth": 0, "info": 0}
+        self.rgb_sub = self.create_subscription(
+            Image,
+            str(self.get_parameter("rgb_topic").value),
+            self._on_rgb,
+            self._camera_qos,
+            callback_group=self._rgb_callback_group,
+        )
+        self.depth_sub = self.create_subscription(
+            Image,
+            str(self.get_parameter("aligned_depth_topic").value),
+            self._on_depth,
+            self._camera_qos,
+            callback_group=self._depth_callback_group,
+        )
+        self.info_sub = self.create_subscription(
+            CameraInfo,
+            str(self.get_parameter("camera_info_topic").value),
+            self._on_info,
+            self._camera_qos,
+            callback_group=self._info_callback_group,
+        )
+
+    def _stop_camera_subscriptions(self) -> None:
+        """Release camera subscriptions when recognition is disabled."""
+        for attribute in ("rgb_sub", "depth_sub", "info_sub"):
+            subscription = getattr(self, attribute)
+            if subscription is not None:
+                self.destroy_subscription(subscription)
+                setattr(self, attribute, None)
+
+    @staticmethod
+    def _stamp_seconds(message) -> float:
+        return float(message.header.stamp.sec) + float(message.header.stamp.nanosec) / 1e9
+
+    def _on_depth(self, depth: Image) -> None:
+        self._input_counts["depth"] += 1
+        if self._enabled.is_set():
+            with self._latest_lock:
+                self._latest_depth = depth
+                self._try_pair_locked()
+
+    def _on_info(self, info: CameraInfo) -> None:
+        self._input_counts["info"] += 1
+        if self._enabled.is_set():
+            with self._latest_lock:
+                self._latest_info = info
+                self._try_pair_locked()
+
+    def _on_rgb(self, rgb: Image) -> None:
+        """Cache RGB and hand the newest time-aligned set to the worker."""
+        self._input_counts["rgb"] += 1
+        if not self._enabled.is_set():
+            return
         with self._latest_lock:
-            self._latest = (rgb, depth, info)
-            self._new_frame.set()
+            self._latest_rgb = rgb
+            self._try_pair_locked()
+
+    def _try_pair_locked(self) -> None:
+        """Pair caches by sensor timestamp; caller holds ``_latest_lock``."""
+        rgb = self._latest_rgb
+        depth = self._latest_depth
+        info = self._latest_info
+        if rgb is None or depth is None or info is None:
+            return
+        rgb_stamp = self._stamp_seconds(rgb)
+        if (
+            abs(rgb_stamp - self._stamp_seconds(depth)) > self.sync_slop
+            or abs(rgb_stamp - self._stamp_seconds(info)) > self.sync_slop
+        ):
+            return
+        if not self._first_frame_logged:
+            self._first_frame_logged = True
+            self.get_logger().info("Received the first enabled RGB-D frame.")
+        self._latest = (rgb, depth, info)
+        self._new_frame.set()
+
+    def _report_input_health(self) -> None:
+        if self._enabled.is_set() and not self._first_frame_logged:
+            self.get_logger().warning(
+                "Camera gate is on but no RGB-D set has paired yet; received "
+                f"rgb={self._input_counts['rgb']}, depth={self._input_counts['depth']}, "
+                f"info={self._input_counts['info']}."
+            )
 
     def _run_worker(self) -> None:
         last_inference = 0.0
@@ -150,15 +316,24 @@ class RgbdYoloNode(Node):
                 frame = self._latest
                 self._latest = None
                 self._new_frame.clear()
-            if frame is None:
+            if frame is None or not self._enabled.is_set():
                 continue
             try:
+                inference_started = time.monotonic()
                 self._process_frame(*frame)
+                if not self._first_inference_logged:
+                    self._first_inference_logged = True
+                    elapsed = time.monotonic() - inference_started
+                    self.get_logger().info(
+                        f"First enabled RGB-D inference completed in {elapsed:.2f} s."
+                    )
             except Exception as error:  # Keep one bad image or model result from killing the worker.
                 self.get_logger().error(f"RGB-D YOLO worker dropped frame: {error}")
             last_inference = time.monotonic()
 
     def _process_frame(self, rgb_msg: Image, depth_msg: Image, info_msg: CameraInfo) -> None:
+        if not self._enabled.is_set():
+            return
         bgr_image = self.bridge.imgmsg_to_cv2(rgb_msg, desired_encoding="bgr8")
         depth_image = self.bridge.imgmsg_to_cv2(depth_msg, desired_encoding="passthrough")
         if not validate_aligned_dimensions(
@@ -179,6 +354,10 @@ class RgbdYoloNode(Node):
             return
 
         detections = self.detector.infer(bgr_image)
+        # Disabling during a long inference must not leak a late detection into
+        # the next navigation leg.
+        if not self._enabled.is_set():
+            return
         debug_image = bgr_image.copy()
         output = DetectedObjectArray()
         output.header.frame_id = self.target_frame
@@ -230,13 +409,18 @@ class RgbdYoloNode(Node):
                 continue
             clearance = None
             if self.surface_filter_enabled:
+                # The support ring must look past the scanned tabletop (the
+                # surface right behind the object and the room behind the table
+                # edge), so it uses its own window instead of the detection
+                # window. Reusing minimum_depth/maximum_depth here collapses the
+                # clearance of real objects to ~0.00 m and rejects them.
                 clearance = surface_clearance_for_bbox(
                     depth_image,
                     depth_msg.encoding,
                     bounds,
                     depth,
-                    self.minimum_depth,
-                    self.maximum_depth,
+                    self.support_minimum_depth,
+                    self.support_maximum_depth,
                     self.support_ring_scale,
                     self.minimum_support_pixels,
                 )
@@ -272,6 +456,25 @@ class RgbdYoloNode(Node):
             except ValueError as error:
                 self._draw_detection(debug_image, detection, str(error), (0, 0, 255))
                 continue
+
+            # Real-coordinate gate: an object that only ever appears on a
+            # tabletop cannot sit under the table. Table legs and the gap
+            # between them survive the 2D, depth and support-ring checks, so
+            # reject them here with the transformed height.
+            if self.object_height_filter_enabled:
+                height_reason = height_rejection_reason(
+                    transformed.point.z,
+                    self.minimum_object_height,
+                    self.maximum_object_height,
+                )
+                if height_reason is not None:
+                    self._draw_detection(
+                        debug_image,
+                        detection,
+                        f"height rejected; {height_reason}",
+                        (0, 165, 255),
+                    )
+                    continue
 
             self._sequence += 1
             detected = DetectedObject()
@@ -342,6 +545,8 @@ class RgbdYoloNode(Node):
         return [sphere, label]
 
     def destroy_node(self) -> bool:
+        self._enabled.clear()
+        self._stop_camera_subscriptions()
         self._stop_worker.set()
         self._new_frame.set()
         if hasattr(self, "_worker") and self._worker.is_alive():
@@ -352,13 +557,17 @@ class RgbdYoloNode(Node):
 def main(args=None) -> None:
     rclpy.init(args=args)
     node = None
+    executor = MultiThreadedExecutor(num_threads=4)
     try:
         node = RgbdYoloNode()
-        rclpy.spin(node)
+        executor.add_node(node)
+        executor.spin()
     except KeyboardInterrupt:
         pass
     finally:
         if node is not None:
+            executor.remove_node(node)
             node.destroy_node()
+        executor.shutdown()
         if rclpy.ok():
             rclpy.shutdown()

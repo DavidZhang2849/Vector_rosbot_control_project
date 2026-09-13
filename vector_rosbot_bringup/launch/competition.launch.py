@@ -36,6 +36,7 @@ def generate_launch_description() -> LaunchDescription:
     map_aligned_to_gazebo = LaunchConfiguration("map_aligned_to_gazebo")
     map_file = LaunchConfiguration("map")
     gz_world = LaunchConfiguration("gz_world")
+    rviz = LaunchConfiguration("rviz")
 
     task_parameters = PathJoinSubstitution(
         [
@@ -58,6 +59,7 @@ def generate_launch_description() -> LaunchDescription:
         [
             DeclareLaunchArgument("start_simulation", default_value="true"),
             DeclareLaunchArgument("start_nav2", default_value="true"),
+            DeclareLaunchArgument("rviz", default_value="true"),
             DeclareLaunchArgument("use_sim_time", default_value="true"),
             DeclareLaunchArgument("use_mock_perception", default_value="false"),
             DeclareLaunchArgument("use_mock_manipulation", default_value="true"),

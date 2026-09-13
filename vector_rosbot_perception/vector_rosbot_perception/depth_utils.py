@@ -94,14 +94,13 @@ def surface_clearance_for_bbox(
     """Estimate how far a detection protrudes from its local supporting surface.
 
     The support depth is the median valid depth in an expanded ring immediately
-    outside the detection box.  A real object viewed from above is closer to the
-    camera than that ring, so ``support_depth - object_depth`` is positive.  A
+    outside the detection box. A real object viewed from above is closer to the
+    camera than that ring, so ``support_depth - object_depth`` is positive. A
     false detection covering a flat table normally has clearance near zero.
 
-    This is deliberately local: no fixed table height is assumed, so detections
-    on several tables at different heights are handled independently.  ``None``
-    means that the surrounding ring did not contain enough valid depth samples;
-    callers should fail open rather than discard an object near an image edge.
+    ``None`` means that the surrounding ring did not contain enough valid depth
+    samples; callers fail open so edge detections are not discarded solely due
+    to missing support pixels.
     """
     if (
         depth_image.ndim != 2

@@ -25,11 +25,38 @@ Gazebo RGB-D camera
 - `rgbd_yolo_node`：RGB、已配准深度和 RGB CameraInfo 同步后，使用 YOLO 进行
   2D 检测、深度中位数定位，并按原始图像时间戳转换到指定 TF frame。
 
-截至 2026-09-11，仿真 RGB-D 相机、Gazebo 到 ROS 2 的 bridge、比赛权重实时
-YOLO、深度定位、`camera -> base_link` TF 和 RViz 检测显示已经跑通；实测可以
-稳定识别苹果并输出三维坐标，但可乐罐仍存在错分类，桌沿仍有少量持续误检，
-因此尚未达到可评分精度。多帧确认 tracker、`map` 下的评分坐标、评分答案 JSON
-导出、`ScanAndCount` action server 和抓取目标姿态估计仍未完成。
+截至 2026-09-12，仿真 RGB-D 相机、深度到彩色光学坐标系的配准、YOLO 推理、
+图像时间戳 TF、`map` 三维坐标、多帧确认和跨航点空间去重均已跑通。识别节点
+默认关闭图像订阅，由航点导航器只在每个到点后的 5 秒停留期打开。当前仍缺少
+评分答案 JSON 导出、`ScanAndCount` action server 和抓取目标姿态估计；比赛识别
+精度仍取决于团队专用权重，通用 COCO 权重只能验证运行链路。
+
+## 航点联动运行
+
+首次配置视觉环境时，正常有管理员权限的 Humble 主机可安装：
+
+```bash
+sudo apt install ros-humble-depth-image-proc
+python3 -m pip install --user --index-url https://download.pytorch.org/whl/cpu \
+  torch==2.3.1 torchvision==0.18.1
+python3 -m pip install --user numpy==1.24.4 opencv-python==4.10.0.84 \
+  ultralytics==8.4.143
+```
+
+本机没有 sudo 权限，因此 `depth_image_proc` 已安装到
+`~/.local/ros-depth-image-proc/opt/ros/humble`；本包的配准 launch 会自动发现该
+前缀。可用 `scripts/check_environment.sh --perception` 验证 Python 依赖、模型和
+配准组件。
+
+```bash
+export VECTOR_YOLO_MODEL=/absolute/path/to/best.pt
+ros2 launch vector_rosbot_bringup waypoint_inspection.launch.py
+```
+
+`yolo_tf_debug.yaml` 默认使用 0.28–1.50 m 有效深度、局部支撑面凸起量和检测框
+几何尺寸三级规则过滤 YOLO 候选。`object_counter` 只跟踪置信度大于等于 0.60
+的候选，并要求同类目标在 `map` 平面 0.12 m 范围内累计观测至少 3 帧后才进入
+稳定计数。相机门控服务为 `/vector/perception/set_enabled`。
 
 当前低误检与自动评测阶段的独立实施提示词位于
 `../docs/perception_phase_a_prompt.md`。
@@ -71,11 +98,11 @@ map 坐标 -> 多帧确认 -> 跨位置去重 -> 结果冻结 -> 自动答案 JS
 | 评分要求 | 当前状态 | 是否满足 |
 |---|---|---|
 | 正确识别指定类别 | 苹果稳定，可乐罐仍会错分类 | 不满足，需补真实视角数据 |
-| 输出物体中心 `x、y` | 已输出三维坐标 | 仅为 `base_link`，不满足评分坐标系 |
+| 输出物体中心 `x、y` | 已输出 `map` 三维坐标 | 满足运行链路，仍需做真值误差标定 |
 | 使用观测时间的 TF | `rgbd_yolo_node` 已实现 | 满足 |
 | 只保留裁判发布类别 | YOLO YAML 当前列出全部候选类别 | 不满足 |
-| 跨帧、跨视角只计一次 | `object_counter` 有距离去重 | 未接入真实 YOLO，且没有多帧确认 |
-| 单帧误检不进入答案 | 首次高置信度检测会立即建立记录 | 不满足 |
+| 跨帧、跨视角只计一次 | `map` 平面 0.12 m 空间去重 | 已接入；漂移不超过 0.12 m 时合并 |
+| 单帧误检不进入计数 | 同类近邻累计至少 3 帧才发布稳定目标 | 满足 |
 | 未识别类别写空数组 | 组委会保存函数支持 | 尚未接入 |
 | 自动生成 `<group_number>_answer.json` | 没有正式答案导出节点 | 不满足 |
 | 必要时提交四个地图角点 | 没有 corners 配置与导出 | 尚未实现 |
@@ -115,12 +142,12 @@ map 坐标 -> 多帧确认 -> 跨位置去重 -> 结果冻结 -> 自动答案 JS
 
 ### 达到可评分初版 Demo 的最小改动顺序
 
-1. 发布稳定的 `map -> odom -> base_link` TF，并把真实 YOLO 的
-   `target_frame` 从 `base_link` 改为 `map`。
+1. 验证当前 `map -> odom -> base_link` TF 和真实 YOLO 的 `map`
+   `target_frame` 在比赛地图中保持稳定。
 2. 在真实 YOLO 模式下同时启动 `object_counter`；输入消息的
    `header.frame_id` 必须为 `map`。
-3. 在计数器之前加入多帧确认：建议最近 5 帧至少命中 3 帧，并使用多帧位置
-   中位数或均值。单帧误检不得进入最终列表。
+3. 验证计数器的多帧确认：同类目标需在 0.12 m 内累计至少 3 帧，且每帧置信度
+   都大于等于 0.60；单帧误检不得进入最终列表。
 4. 发布一份包含已确认物体位置的稳定结果。只有 counts 不能生成评分答案。
 5. 让目标类别接口接受组委会实际发布的类别列表。正式比赛是三个类别，
    `example.world` 接口测试只有 `apple` 和 `coke_can` 两个类别；测试代码不能
@@ -445,8 +472,9 @@ Gazebo 物体真值可用于离线标注和评测；除非规则明确允许，�
 
 ### 阶段 6：多帧确认、跟踪和去重
 
-当前 `object_counter` 能按 tracking ID 或三维近邻去重，但单次高置信度观测
-即可进入计数。真实视觉应在它前面增加 tracker，并且只发布确认后的轨迹。
+当前 `object_counter` 按 tracking ID 或同类目标的平面近邻进行关联，并要求同一
+轨迹累计至少 3 帧有效观测后才进入计数和 `stable_objects`。同一图像中的多个
+重叠框只算该轨迹的一次观测。
 
 推荐状态机：
 
@@ -466,9 +494,9 @@ hit_count/miss_count
 first_seen/last_seen
 ```
 
-第一版可以使用“同类别 + 三维最近邻”，例如最近 5 帧至少命中 3 帧且位置
-稳定后才确认为真实目标。后续再按需要加入 2D IoU、尺寸、外观特征、Hungarian
-匹配或卡尔曼滤波。
+当前第一版使用“同类别 + `map` 平面 0.12 m 最近邻”，累计 3 帧后确认为真实
+目标。后续若需引入滑动时间窗、丢失状态或更严格的连续帧语义，可再增加独立
+tracker、2D IoU、尺寸、外观特征、Hungarian 匹配或卡尔曼滤波。
 
 必须测试：
 
@@ -760,33 +788,44 @@ vector_rosbot_perception/tools/evaluate_gazebo_perception.py \
    pose 完全一致；没有深度或没有该时间点 TF 的框只出现在 debug image，不会发布
    假坐标。
 
-   默认启用动态桌面过滤。节点会在每个检测框外围建立局部深度环带，用环带的中值
-   深度作为该候选自己的支撑面深度，再计算物体相对支撑面的凸起量。因此它不依赖
-   固定桌面高度，可同时处理多张不同高度的桌子。凸起量小于
-   `minimum_surface_clearance` 的候选不会发布到 `detections_3d`，并会在
-   `debug_image` 中以橙色标为 `surface rejected`。相关参数位于
+   默认启用置信度、检测框几何尺寸、中心 ROI 有效深度、局部支撑面凸起量和
+   真实坐标高度五级过滤。YOLO 输出框必须依次通过置信度、框尺寸、有效深度和
+   支撑面凸起量检查，才会进行三维投影和 TF 转换；转换后的 `map` 高度还要落在
+   允许窗口内。超出距离范围、没有有效深度、与局部支撑面高度差不足、真实高度
+   低于桌面或缺少对应时间点 TF 的候选都不会发布。参数位于
    `config/yolo_tf_debug.yaml`：
 
-   - `surface_filter_enabled`：启用或关闭过滤；
-   - `minimum_surface_clearance`：最小凸起量，默认 `0.015 m`；
-   - `support_ring_scale`：检测框外围环带的扩展比例，默认 `1.35`；
-   - `minimum_support_pixels`：估计支撑面所需的最少有效深度像素。
-
-   框靠近画面边界且外围有效深度不足时，过滤器会保留该候选，避免误删真实物体。
-
-   为处理横跨桌沿和远背景、被深度差误认为凸起物体的巨大框，节点还默认启用
-   与图像分辨率无关的框几何过滤。以下参数分别限制框占整幅图像的最大面积、宽度
-   和高度比例：
-
    ```yaml
+   confidence_threshold: 0.65
+   minimum_depth: 0.35
+   maximum_depth: 1.45
+   roi_scale: 0.50
+   surface_filter_enabled: true
+   minimum_surface_clearance: 0.02
+   support_ring_scale: 1.35
+   minimum_support_pixels: 50
+   support_minimum_depth: 0.20
+   support_maximum_depth: 3.00
    geometry_filter_enabled: true
-   maximum_box_area_ratio: 0.08
-   maximum_box_width_ratio: 0.45
-   maximum_box_height_ratio: 0.65
+   maximum_box_area_ratio: 0.06
+   maximum_box_width_ratio: 0.35
+   maximum_box_height_ratio: 0.55
+   object_height_filter_enabled: true
+   minimum_object_height: 0.70
+   maximum_object_height: 1.20
    ```
 
-   被拒绝候选只在 `debug_image` 中以橙色标为 `geometry rejected`，不会进入
-   `/vector/perception/detections_3d`。
+   支撑面凸起量使用独立的 `support_minimum_depth`/`support_maximum_depth` 窗口，
+   不能复用检测窗口：检测窗口收紧到 0.35–1.45 m 后，支撑环里只剩桌面本身，
+   真目标的凸起量会从 0.057–0.138 m 塌缩到 0.001–0.007 m，反而被
+   `minimum_surface_clearance` 全部丢弃。支撑环必须能看到物体正后方的桌面和
+   桌沿以外的背景，检测窗口才负责“只保留车前目标桌面的候选”。
+
+   高度窗口按 `example.world` 的桌面标定：桌面在 0.78 m，比赛物体只会出现在
+   桌面上方，因此 `map` 高度低于 0.70 m 的候选（桌腿、桌腿之间的空隙、透过
+   空隙看到的远背景和地面）直接丢弃，高于 1.20 m 的候选（桌面上方的墙面和
+   背景）同样丢弃。阈值是世界相关的：换正式 world 前用真值重新测量桌面高度，
+   并把 `minimum_object_height` 设为桌面高度减去约 0.08 m 的安全余量。
 
 7. `perception.launch.py` 保留旧 mock 演示。`use_mock:=true` 与
    `use_yolo:=true` 互斥，避免两个节点同时发布 `/vector/perception/detections_3d`；

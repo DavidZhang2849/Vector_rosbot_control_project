@@ -11,11 +11,16 @@ object_counter:
     map_frame: map
     # Keep one empty item so ROS 2 infers string[]; the node filters it out.
     target_classes: [""]
-    minimum_confidence: 0.60
-    # Tune against localization noise and minimum spacing between real objects.
-    deduplication_distance: 0.08
-    # Require repeated visual observations before publishing a scoring candidate.
-    minimum_observations: 3
+    # Inclusive counter threshold: confidence >= 0.65 enters tracking/counting.
+    # Keep this equal to rgbd_yolo_node.confidence_threshold in
+    # yolo_tf_debug.yaml so a detector change cannot silently admit weaker
+    # candidates here; the measured table/leg-gap false positives stay <= 0.60
+    # while the real tabletop objects score 0.95-0.99.
+    minimum_confidence: 0.65
+    # Maximum map-frame drift when matching the same physical object.
+    deduplication_distance: 0.12
+    # Require repeated observations before publishing a scoring candidate.
+    minimum_observations: 5
 
 mock_detector:
   ros__parameters:

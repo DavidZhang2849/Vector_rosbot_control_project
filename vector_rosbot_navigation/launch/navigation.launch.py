@@ -133,7 +133,8 @@ def generate_launch_description() -> LaunchDescription:
                 default_value="false",
                 description=(
                     "Automatically navigate through the five configured "
-                    "waypoints, waiting at least five seconds after each arrival."
+                    "waypoints and run camera recognition for five seconds "
+                    "after each successful arrival."
                 ),
             ),
             GroupAction(

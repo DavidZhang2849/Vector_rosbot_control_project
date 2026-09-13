@@ -15,12 +15,12 @@ from vector_rosbot_interfaces.msg import (
 from vector_rosbot_interfaces.srv import SetTaskTargets
 from visualization_msgs.msg import Marker, MarkerArray
 
-from .tracking import nearest_index, normalize_class_name
+from .tracking import nearest_planar_index, normalize_class_name
 
 
 class ObjectCounter(Node):
-    def __init__(self) -> None:
-        super().__init__("object_counter")
+    def __init__(self, **kwargs) -> None:
+        super().__init__("object_counter", **kwargs)
         self.declare_parameter(
             "input_topic", "/vector/perception/detections_3d"
         )
@@ -33,8 +33,9 @@ class ObjectCounter(Node):
         # ROS 2 cannot infer the element type of an empty array parameter.
         # A single empty string keeps this parameter typed as string[].
         self.declare_parameter("target_classes", [""])
-        self.declare_parameter("minimum_confidence", 0.60)
-        self.declare_parameter("deduplication_distance", 0.08)
+        # Matches config/perception.yaml and the detector threshold.
+        self.declare_parameter("minimum_confidence", 0.65)
+        self.declare_parameter("deduplication_distance", 0.12)
         self.declare_parameter("minimum_observations", 3)
 
         self.map_frame = str(self.get_parameter("map_frame").value).lstrip("/")
@@ -129,10 +130,15 @@ class ObjectCounter(Node):
             return
 
         changed = False
+        # A detector can emit overlapping same-class boxes in one image. One
+        # image is one observation of a track, regardless of box count.
+        observed_this_frame: DefaultDict[str, set] = defaultdict(set)
         for detected in message.objects:
             class_name = normalize_class_name(detected.class_name)
             if self.target_classes and class_name not in self.target_classes:
                 continue
+            # The configured threshold is inclusive: confidence equal to the
+            # boundary is accepted for tracking and counting.
             if detected.confidence < self.minimum_confidence:
                 continue
 
@@ -154,7 +160,7 @@ class ObjectCounter(Node):
                     None,
                 )
             if match is None:
-                match = nearest_index(
+                match = nearest_planar_index(
                     [item["position"] for item in known],
                     position,
                     self.deduplication_distance,
@@ -176,16 +182,19 @@ class ObjectCounter(Node):
                     }
                 )
                 self.next_marker_id += 1
+                observed_this_frame[class_name].add(len(known) - 1)
                 changed = True
             else:
                 track = known[match]
-                previous_observations = track["observations"]
-                track["observations"] += 1
-                if (
-                    previous_observations < self.minimum_observations
-                    <= track["observations"]
-                ):
-                    changed = True
+                if match not in observed_this_frame[class_name]:
+                    previous_observations = track["observations"]
+                    track["observations"] += 1
+                    observed_this_frame[class_name].add(match)
+                    if (
+                        previous_observations < self.minimum_observations
+                        <= track["observations"]
+                    ):
+                        changed = True
                 if detected.confidence > track["confidence"]:
                     # Keep the most confident location instead of creating an FP.
                     track["position"] = position
