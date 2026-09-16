@@ -140,6 +140,18 @@ def launch_setup(context):
     # visible even when gpu_lidar is unavailable on this machine.
     world_tree = ET.parse(gz_world)
     world_element = world_tree.getroot().find("world")
+    if not any(
+        element.get("name", "").endswith("::Contact")
+        for element in world_element.findall("plugin")
+    ):
+        ET.SubElement(
+            world_element,
+            "plugin",
+            {
+                "filename": "ignition-gazebo-contact-system",
+                "name": "gz::sim::systems::Contact",
+            },
+        )
     library = (
         Path(get_package_prefix("vector_rosbot_simulation"))
         / "lib" / "libvector_obstacle_scan.so"
@@ -182,6 +194,18 @@ def launch_setup(context):
         name="gz_obstacle_scan_bridge",
         arguments=["/vector/scan_obstacles@sensor_msgs/msg/LaserScan[gz.msgs.LaserScan"],
         remappings=[("/vector/scan_obstacles", "/scan_obstacles")],
+        output="screen",
+    ))
+    actions.append(Node(
+        package="ros_gz_bridge",
+        executable="parameter_bridge",
+        name="gz_gripper_contact_bridge",
+        arguments=[
+            "/vector/gripper/left_contacts"
+            "@ros_gz_interfaces/msg/Contacts[gz.msgs.Contacts",
+            "/vector/gripper/right_contacts"
+            "@ros_gz_interfaces/msg/Contacts[gz.msgs.Contacts",
+        ],
         output="screen",
     ))
     if apply_nvidia_env:

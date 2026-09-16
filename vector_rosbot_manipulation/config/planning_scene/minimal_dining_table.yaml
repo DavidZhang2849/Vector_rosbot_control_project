@@ -1,0 +1,36 @@
+schema_version: 1
+mode: minimal_fixed
+
+# Robot-mounted collision geometry is already part of MoveIt's RobotModel.
+# Do not duplicate these links as world CollisionObjects.
+robot_collision_geometry:
+  source: robot_description
+  required_links:
+    - body_link
+    - overhead_camera_mast_link
+
+# Navigation remains responsible for room-scale obstacle avoidance.  The arm
+# planner only receives the one support surface needed by the pick operation.
+environment:
+  import_all_world_geometry: false
+  use_occupancy_map: false
+  objects:
+    dining_table_surface:
+      active_region: dining_table_approach
+      add_after_base_stopped: true
+      remove_before_navigation: true
+      frame_id: map
+      primitive: box
+      # Exact tabletop collision from example.world.  A thin finite box is
+      # preferable to an infinite MoveIt plane because it does not block valid
+      # arm motion everywhere outside the physical table footprint.
+      dimensions: [0.5, 1.2, 0.03]
+      pose:
+        # example.world dinning_table_3 is at world (2.7, 2.0, yaw=1.57).
+        # map origin in world is (-1.0, -2.0, yaw=0), hence map (3.7, 4.0).
+        xyz: [3.7, 4.0, 0.765]
+        rpy: [0.0, 0.0, 1.57]
+      source:
+        uri: package://wpr_simulation_ros2/worlds/example.world
+        model: dinning_table_3
+        collision: base_link_fixed_joint_lump__body_link_collision

@@ -1,0 +1,109 @@
+schema_version: 1
+
+# Geometry remains single-sourced from the WPR SDF files.  The loader converts
+# each <collision> element to MoveIt's SolidPrimitive ordering or to a
+# package:// mesh resource.  Do not copy dimensions from the SDF into this file.
+source_package: wpr_simulation_ros2
+pose_reference: sdf_model_origin
+
+defaults:
+  collision:
+    source: sdf_collision
+    representation: auto
+  grasp:
+    # These are conservative planning defaults, not calibrated TCP poses.
+    validated_on_real_hardware: false
+    pregrasp_distance: 0.08
+    approach_distance: 0.06
+    lift_distance: 0.10
+    gripper_opening_margin: 0.01
+    opening_rule: min_xy_extent_plus_margin
+
+profiles:
+  round_top_or_side:
+    candidate_modes: [top, side]
+    preferred_mode: top
+    grip_axis: radial
+  cylinder_side:
+    candidate_modes: [side, top]
+    preferred_mode: side
+    grip_axis: radial
+  low_cylinder_top:
+    candidate_modes: [top]
+    preferred_mode: top
+    grip_axis: radial
+  upright_box_side:
+    candidate_modes: [side, top]
+    preferred_mode: side
+    grip_axis: min_xy
+  flat_box_top:
+    candidate_modes: [top]
+    preferred_mode: top
+    grip_axis: min_xy
+  irregular_mesh:
+    # Mirror the validated cylinder behaviour: irregular meshes are approached
+    # from the side unless an object overrides the mode explicitly.
+    candidate_modes: [side, top]
+    preferred_mode: side
+    grip_axis: mesh_min_xy
+  bowl_rim:
+    candidate_modes: [side]
+    preferred_mode: side
+    grip_axis: mesh_min_xy
+
+objects:
+  apple:
+    sdf: package://wpr_simulation_ros2/models/apple/model.sdf
+    profile: round_top_or_side
+  banana:
+    sdf: package://wpr_simulation_ros2/models/banana/model.sdf
+    profile: irregular_mesh
+  beer:
+    sdf: package://wpr_simulation_ros2/models/beer/model.sdf
+    profile: cylinder_side
+  bleach_cleanser:
+    sdf: package://wpr_simulation_ros2/models/bleach_cleanser/model.sdf
+    profile: irregular_mesh
+  bowl:
+    sdf: package://wpr_simulation_ros2/models/bowl/model.sdf
+    profile: bowl_rim
+  chips_can:
+    sdf: package://wpr_simulation_ros2/models/chips_can/model.sdf
+    profile: cylinder_side
+  coke_can:
+    aliases: [cola]
+    sdf: package://wpr_simulation_ros2/models/coke_can/model.sdf
+    profile: cylinder_side
+  cracker_box:
+    sdf: package://wpr_simulation_ros2/models/cracker_box/model.sdf
+    profile: upright_box_side
+  gelatin_box:
+    sdf: package://wpr_simulation_ros2/models/gelatin_box/model.sdf
+    profile: flat_box_top
+  master_chef_can:
+    sdf: package://wpr_simulation_ros2/models/master_chef_can/model.sdf
+    profile: cylinder_side
+  mustard_bottle:
+    sdf: package://wpr_simulation_ros2/models/mustard_bottle/model.sdf
+    profile: irregular_mesh
+  pitcher_base:
+    sdf: package://wpr_simulation_ros2/models/pitcher_base/model.sdf
+    profile: irregular_mesh
+  potted_meat_can:
+    sdf: package://wpr_simulation_ros2/models/potted_meat_can/model.sdf
+    profile: flat_box_top
+  pudding_box:
+    sdf: package://wpr_simulation_ros2/models/pudding_box/model.sdf
+    profile: flat_box_top
+  sugar_box:
+    sdf: package://wpr_simulation_ros2/models/sugar_box/model.sdf
+    profile: upright_box_side
+  tomato_soup_can:
+    sdf: package://wpr_simulation_ros2/models/tomato_soup_can/model.sdf
+    profile: cylinder_side
+  tuna_fish_can:
+    sdf: package://wpr_simulation_ros2/models/tuna_fish_can/model.sdf
+    profile: low_cylinder_top
+  windex_bottle:
+    sdf: package://wpr_simulation_ros2/models/windex_bottle/model.sdf
+    profile: upright_box_side

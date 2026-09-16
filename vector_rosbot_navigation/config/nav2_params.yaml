@@ -159,19 +159,21 @@ controller_server:
       trajectory_generator_name: dwb_plugins::StandardTrajectoryGenerator
       debug_trajectory_details: false
       publish_local_plan: true
-      # Match the downstream smoother; the base limiter disallows strafing.
+      # Matched to the downstream smoother and the base limiter (0.5 m/s).
+      # The base tracks 0.15/0.30/0.50 m/s to 98-101 % in simulation, so DWB
+      # must not be the bottleneck at 0.15 m/s.
       min_vel_x: 0.0
       min_vel_y: 0.0
-      max_vel_x: 0.15
+      max_vel_x: 0.5
       max_vel_y: 0.0
       max_vel_theta: 0.5
       min_speed_xy: 0.0
-      max_speed_xy: 0.15
+      max_speed_xy: 0.5
       min_speed_theta: 0.0
-      acc_lim_x: 0.1
+      acc_lim_x: 0.5
       acc_lim_y: 0.0
       acc_lim_theta: 0.6
-      decel_lim_x: -0.3
+      decel_lim_x: -0.5
       decel_lim_y: 0.0
       decel_lim_theta: -0.6
       vx_samples: 20
@@ -184,10 +186,12 @@ controller_server:
       prune_distance: 1.0
       forward_prune_distance: 0.8
       shorten_transformed_plan: true
-      # At 0.15 m/s, poses are at most 1.5 cm apart, below the 2.5 cm grid.
-      # Fixed time steps also check braking trajectories at very low speeds.
+      # At 0.5 m/s a 0.1 s granularity would space poses 5 cm apart, i.e. two
+      # 2.5 cm local-costmap cells, so collision scoring could skip cells.
+      # 0.05 s keeps the pose spacing at or below one cell across the speed
+      # range. Fixed time steps also check braking trajectories at low speeds.
       discretize_by_time: true
-      time_granularity: 0.1
+      time_granularity: 0.05
       transform_tolerance: 0.3
       xy_goal_tolerance: 0.15
       trans_stopped_velocity: 0.02
@@ -402,22 +406,24 @@ velocity_smoother:
     smoothing_frequency: 20.0
     scale_velocities: false
     feedback: OPEN_LOOP
-    # Match DWB's rollout limits, including stronger braking than acceleration.
+    # Match DWB's rollout limits exactly. If the smoother clipped these, the
+    # base would accelerate/brake slower than the trajectories DWB planned
+    # against, which invalidates its collision checks.
     # Negative x is reserved for collision-checked recovery behaviors.
     max_velocity:
-    - 0.15
+    - 0.5
     - 0.0
     - 0.5
     min_velocity:
-    - -0.15
+    - -0.5
     - 0.0
     - -0.5
     max_accel:
-    - 0.1
+    - 0.5
     - 0.0
     - 0.6
     max_decel:
-    - -0.3
+    - -0.5
     - 0.0
     - -0.6
     odom_topic: /odometry/filtered

@@ -18,6 +18,14 @@ mock_pick_place_server:
 # ROS parameter-file form lets the future node reuse it directly.
 moveit2_pick_place_server:
   ros__parameters:
+    object_catalog_package: vector_rosbot_manipulation
+    object_catalog_relative_path: config/grasp_objects/catalog.yaml
+    require_validated_grasp_profile: true
+    planning_scene_config_package: vector_rosbot_manipulation
+    planning_scene_config_relative_path: config/planning_scene/minimal_dining_table.yaml
+    planning_scene_mode: minimal_fixed
+    import_room_geometry: false
+    use_moveit_occupancy_map: false
     planning_group: manipulator
     planning_frame: base_link
     end_effector_link: end_effector_link
@@ -32,3 +40,115 @@ moveit2_pick_place_server:
     require_base_stopped: true
     require_stow_before_navigation: true
     stage_timeout: 15.0
+
+# One-shot YOLO-targeted minimum grasp. The only runtime inputs are the exact
+# catalogue object name and the explicit execution safety switch.
+manual_minimal_pick:
+  ros__parameters:
+    object_name: ""
+    # Safety: planning-only unless the operator explicitly changes this.
+    execute: false
+    detections_topic: /vector/perception/detections_3d
+    detection_timeout: 8.0
+    minimum_detection_confidence: 0.65
+    minimum_detection_samples: 3
+    detection_consistency_tolerance: 0.04
+    detection_surface_height_tolerance: 0.08
+    # rgbd_yolo_node publishes a depth point on the visible surface. Since the
+    # object faces the robot, shift it away from the robot by half the catalogue
+    # approach depth. Use center_xy only if perception later publishes centres.
+    detection_pose_reference: front_surface
+    planning_group: manipulator
+    planning_frame: base_link
+    end_effector_link: end_effector_link
+    move_action: /move_action
+    execute_action: /execute_trajectory
+    gripper_action: /gripper_controller/gripper_cmd
+    apply_scene_service: /apply_planning_scene
+    get_scene_service: /get_planning_scene
+    state_validity_service: /check_state_validity
+    joint_state_topic: /joint_states
+    odom_topic: /odometry/wheels
+    require_base_stopped: true
+    base_stop_linear_tolerance: 0.01
+    base_stop_angular_tolerance: 0.02
+    base_stop_settle_time: 0.5
+    server_timeout: 10.0
+    state_timeout: 5.0
+    stage_timeout: 30.0
+    planning_attempts: 3
+    planning_timeout: 5.0
+    velocity_scaling: 0.10
+    acceleration_scaling: 0.10
+    joint_goal_tolerance: 0.01
+    # Radians. Expanded matches the former Home/grasp-ready state. Folded is
+    # (joint1, joint2, joint3, joint4) = (0, -84, 80, 28) degrees.
+    expanded_joint_positions: [0.0, -1.0, 0.7, 0.3]
+    folded_joint_positions: [0.0, -1.4660765716752369, 1.3962634015954636, 0.4886921905584123]
+    approach_distance: 0.06
+    # 顶抓物体改为从"侧上方"沿夹爪轴线接近：夹爪轴线与水平面成
+    # top_grasp_min_tool_pitch ~ top_grasp_max_tool_pitch（默认 40°~60°）。
+    # 规划器从最陡的 60° 开始逐度放宽，取第一个"接近+抬升"都可行的角度，
+    # 因此高物体自动用更浅的角度。严格竖直不可用（0.78 m 桌面以上需要
+    # joint4 > 1.97 rad 上限，且腕部超出可达半径），故上限取 60°。
+    # 两个参数设为相同值可固定单一角度。
+    top_approach_clearance: 0.02
+    # 当前打开夹爪相对 TCP 的保守碰撞包络。倾斜 p 后最低点位于 TCP 下方
+    # overhang*sin(p) + half_height*cos(p)，再额外保留桌面净空。
+    top_gripper_forward_overhang: 0.042
+    top_gripper_half_height: 0.058
+    top_table_clearance: 0.005
+    top_grasp_min_tool_pitch: 0.6981317007977318
+    top_grasp_max_tool_pitch: 1.0471975511965976
+    cartesian_step: 0.02
+    lift_ceiling_z: 1.10
+    lift_sample_step: 0.01
+    lift_limit_margin_z: 0.01
+    minimum_lift_distance: 0.05
+    table_xy_tolerance: 0.03
+    minimum_grasp_height_above_table: 0.025
+    maximum_grasp_width: 0.14
+    gripper_open_position: 0.038
+    # 使用 URDF 的实际闭合下限。闭合采用 2 mm 小步进，每步间隔 80 ms，既限制
+    # 仿真中的平均闭合速度，也避免首次碰撞时施加过大的瞬时位移。
+    gripper_closed_position: -0.020
+    gripper_max_effort: 5.0
+    gripper_contact_poll_period: 0.05
+    # 仿真抓取必须使用 Gazebo 物理接触传感器，不再用 MoveIt 几何重叠代替。
+    # 实机没有 Gazebo 时可显式设为 false，回退到 MoveIt 接触检查。
+    gripper_require_gazebo_contacts: true
+    gripper_left_contact_topic: /vector/gripper/left_contacts
+    gripper_right_contact_topic: /vector/gripper/right_contacts
+    gripper_gazebo_contact_max_age: 0.20
+    gripper_close_step: 0.002
+    gripper_close_step_pause: 0.08
+    # 双侧接触后继续尝试闭合至少 1.2 s。只有最近 0.5 s 的实测关节位置波动
+    # 不超过 0.2 mm，才允许抬升。
+    gripper_post_contact_hold_time: 1.20
+    gripper_post_contact_timeout: 4.0
+    gripper_stability_window: 0.50
+    gripper_position_stability_tolerance: 0.0002
+    # q=0 时单侧内表面离中心 17.7 mm。物体模型半径 r 对应的理论接触位置
+    # 为 q=r-0.0177；允许再搜索 6 mm，双侧实接触后再压紧 3 mm。
+    gripper_zero_position_half_gap: 0.0177
+    gripper_model_contact_search_travel: 0.006
+    gripper_pressure_travel: 0.003
+    # Expanded rosbot_xl manipulation URDF dimensions used by analytic IK.
+    # arm_shoulder_z follows body.xacro: the joint1 spacer cylinder was tripled
+    # (0.12 -> 0.36 m), which lifts every arm joint by +0.24 m
+    # (0.4159 + 0.24 = 0.6559).
+    arm_mount_x: -0.11
+    arm_mount_y: 0.0
+    arm_shoulder_z: 0.6559
+    # 新机械臂把 link3(上臂) 与 link4(前臂) 加长了 1.4 倍:
+    #   joint3 偏移 (0.048, 0.256) -> (0.0672, 0.3584)
+    #   joint4 偏移 0.248 -> 0.3472
+    # link5 与夹爪保持不变，因此 arm_tool_length 仍是 0.252，抓取姿态解析式不变，
+    # 只是可达范围由 0.62 m 增大到 0.84 m 前伸。修改 body.xacro 时必须同步这组值，
+    # 否则节点会在启动时用 arm_model_tolerance 拒绝规划。
+    arm_upper_x: 0.0672
+    arm_upper_z: 0.3584
+    arm_forearm_length: 0.3472
+    arm_tool_length: 0.252
+    arm_model_tolerance: 0.01
+    joint_limit_margin: 0.01
