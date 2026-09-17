@@ -23,10 +23,14 @@ from std_srvs.srv import SetBool
 
 
 DEFAULT_ROUTE = [
-    "living_room_scantable_1",
-    "living_room_scantable_2",
-    "living_room_scantable_3",
-    "living_room_scantable_4",
+    "living_room_scantable_1.1",
+    "living_room_scantable_1.2",
+    "living_room_scantable_2.1",
+    "living_room_scantable_2.2",
+    "living_room_scantable_3.1",
+    "living_room_scantable_3.2",
+    "living_room_scantable_4.1",
+    "living_room_scantable_4.2",
     "dining_table_approach",
 ]
 

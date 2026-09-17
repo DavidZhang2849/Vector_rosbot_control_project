@@ -6,23 +6,39 @@ regions:
     position: [0.0, 0.0, 0.0]
     orientation: [0.0, 0.0, 0.0, 1.0]
     verified: true
-  living_room_scantable_1:
-    position: [-3.177015542984009, -0.9477481245994568, 0.0]
-    orientation: [0.0, 0.0, -0.07332002213415595, 0.9973084649967867]
+  living_room_scantable_1.1:
+    position: [-3.288081407546997, -1.3631197214126587, 0.0]
+    orientation: [0.0, 0.0, -1.3631197214126587, 0.9987639693370274]
     verified: true
-  living_room_scantable_2:
-    position: [-2.259610891342163, 0.9192617535591125, 0.0]
-    orientation: [0.0, 0.0, -0.7024454845171237, 0.711739244802685]
+  living_room_scantable_1.2:
+    position: [-3.310032367706299, -0.5963559150695801, 0.0]
+    orientation: [0.0, 0.0, -0.1824644593772992, 0.9832124496079929]
     verified: true
-  living_room_scantable_3:
-    position: [-1.0649206638336182, 1.1182092428207397, 0.0]
-    orientation: [0.0, 0.0, 0.7081183374343332, 0.7060937757757364]
+  living_room_scantable_2.1:
+    position: [-3.310032367706299, -0.5963559150695801, 0.0]
+    orientation: [0.0, 0.0, 0.20531046141230744, 0.9786968960994336]
     verified: true
-  living_room_scantable_4:
+    living_room_scantable_2.2:
+    position: [-2.2816367149353027, 0.7883238792419434, 0.0]
+    orientation: [0.0, 0.0, -0.7000006251121191, 0.7141422301213131]
+    verified: true
+  living_room_scantable_3.1:
+    position: [-2.380591630935669, 1.3686562776565552, 0.0]
+    orientation: [0.0, 0.0, 0.21034694307891091, 0.9776268017691401]
+    verified: true
+    living_room_scantable_3.2:
+    position: [-0.14133355021476746, 1.0155338048934937, 0.0]
+    orientation: [0.0, 0.0, 0.9090783699369301, 0.4166251520405531]
+    verified: true
+  living_room_scantable_4.1:
     position: [0.6759946942329407, -0.6169800758361816, 0.0]
     orientation: [0.0, 0.0, 0.005074499333639825, 0.9999871246453691]
     verified: true
+  living_room_scantable_4.2:
+    position: [1.309983491897583, 0.7534078359603882, 0.0]
+    orientation: [0.0, 0.0, -0.6327418862504259, 0.7743627737593363]
+    verified: true
   dining_table_approach:
-    position: [3.657975889900358, 4.500327992713321, 0.0]
-    orientation: [0.0, 0.0, -0.7260609729683097, 0.687630324762013]
+    position: [3.6993517875671387, 4.752820014953613, 0.0]
+    orientation: [0.0, 0.0, -0.7036411738200414, 0.7105554858736608]
     verified: true
