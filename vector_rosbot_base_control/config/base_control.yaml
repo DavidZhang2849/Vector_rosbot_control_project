@@ -3,9 +3,9 @@ velocity_limiter:
     input_topic: /vector/cmd_vel_raw
     output_topic: /cmd_vel
     # Start conservatively. Tune only after collision-free simulation tests.
-    max_linear_x: 0.25
+    max_linear_x: 0.5
     max_linear_y: 0.0
-    max_angular_z: 0.6
+    max_angular_z: 0.5
     command_timeout: 0.5
 
 safe_motion_demo:

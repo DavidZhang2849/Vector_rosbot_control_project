@@ -34,9 +34,9 @@ class ObjectCounter(Node):
         # A single empty string keeps this parameter typed as string[].
         self.declare_parameter("target_classes", [""])
         # Matches config/perception.yaml and the detector threshold.
-        self.declare_parameter("minimum_confidence", 0.65)
+        self.declare_parameter("minimum_confidence", 0.90)
         self.declare_parameter("deduplication_distance", 0.12)
-        self.declare_parameter("minimum_observations", 3)
+        self.declare_parameter("minimum_observations", 5)
 
         self.map_frame = str(self.get_parameter("map_frame").value).lstrip("/")
         self.minimum_confidence = float(
@@ -130,9 +130,10 @@ class ObjectCounter(Node):
             return
 
         changed = False
-        # A detector can emit overlapping same-class boxes in one image. One
-        # image is one observation of a track, regardless of box count.
-        observed_this_frame: DefaultDict[str, set] = defaultdict(set)
+        # Process strongest detections first. Overlapping boxes, including
+        # boxes with different predicted classes, represent only one physical
+        # observation in a frame; the lower-confidence candidates are ignored.
+        candidates = []
         for detected in message.objects:
             class_name = normalize_class_name(detected.class_name)
             if self.target_classes and class_name not in self.target_classes:
@@ -141,32 +142,44 @@ class ObjectCounter(Node):
             # boundary is accepted for tracking and counting.
             if detected.confidence < self.minimum_confidence:
                 continue
+            candidates.append((float(detected.confidence), class_name, detected))
+
+        observed_this_frame = set()
+        for _, class_name, detected in sorted(
+            candidates, key=lambda candidate: candidate[0], reverse=True
+        ):
 
             position = (
                 detected.pose.position.x,
                 detected.pose.position.y,
                 detected.pose.position.z,
             )
-            known = self.tracked[class_name]
-
+            references = [
+                (known_class, index, track)
+                for known_class, tracks in self.tracked.items()
+                for index, track in enumerate(tracks)
+            ]
             match = None
             if detected.tracking_id:
                 match = next(
                     (
-                        index
-                        for index, item in enumerate(known)
-                        if item["tracking_id"] == detected.tracking_id
+                        reference
+                        for reference in references
+                        if reference[2]["tracking_id"] == detected.tracking_id
                     ),
                     None,
                 )
             if match is None:
-                match = nearest_planar_index(
-                    [item["position"] for item in known],
+                nearest = nearest_planar_index(
+                    [reference[2]["position"] for reference in references],
                     position,
                     self.deduplication_distance,
                 )
+                if nearest is not None:
+                    match = references[nearest]
 
             if match is None:
+                known = self.tracked[class_name]
                 known.append(
                     {
                         "tracking_id": detected.tracking_id,
@@ -182,21 +195,28 @@ class ObjectCounter(Node):
                     }
                 )
                 self.next_marker_id += 1
-                observed_this_frame[class_name].add(len(known) - 1)
+                observed_this_frame.add(known[-1]["marker_id"])
                 changed = True
             else:
-                track = known[match]
-                if match not in observed_this_frame[class_name]:
+                matched_class, matched_index, track = match
+                marker_id = int(track["marker_id"])
+                if marker_id not in observed_this_frame:
                     previous_observations = track["observations"]
                     track["observations"] += 1
-                    observed_this_frame[class_name].add(match)
+                    observed_this_frame.add(marker_id)
                     if (
                         previous_observations < self.minimum_observations
                         <= track["observations"]
                     ):
                         changed = True
                 if detected.confidence > track["confidence"]:
-                    # Keep the most confident location instead of creating an FP.
+                    # The highest-confidence observation owns the final class,
+                    # location and marker, even when another view predicted a
+                    # different class for this same physical object.
+                    if matched_class != class_name:
+                        self.tracked[matched_class].pop(matched_index)
+                        self.tracked[class_name].append(track)
+                    track["tracking_id"] = detected.tracking_id
                     track["position"] = position
                     track["confidence"] = float(detected.confidence)
                     track["size"] = (

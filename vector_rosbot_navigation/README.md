@@ -68,7 +68,7 @@ ros2 launch vector_rosbot_navigation navigation.launch.py \
 | `rviz_config` | 本包 `rviz/navigation.rviz` | RViz 配置路径 |
 | `start_velocity_limiter` | `true` | 已由其他入口启动限速节点时设 `false` |
 | `start_named_client` | `true` | 保留原有房间名导航接口，可独立关闭 |
-| `start_waypoint_sequence` | `false` | 显式启用五个目标点的自动顺序导航 |
+| `start_waypoint_sequence` | `false` | 显式启用九个目标点的自动顺序导航 |
 
 仿真要求提供 `/scan`（LaserScan）、`/odometry/wheels`（Odometry）和 `odom → base_link → 激光坐标系` 的 TF。`wheel_odometry_tf` 从轮速里程计发布仿真所需 TF，并隔离全零 IMU 导致的无效厂商 EKF TF。`/robot_description` 用于 RViz 模型显示。AMCL 使用 `base_link` 和麦克纳姆底盘对应的 `OmniMotionModel`；基础导航只使用前进/转向，匹配现有限速器的横向速度上限 0。
 
@@ -90,7 +90,12 @@ controller_server / behavior_server
 
 ## Costmap 与避障边界
 
-`config/nav2_params.yaml` 默认启用 DWB，每秒评估 20 次候选速度及未来 2.5 s 的轨迹。`BaseObstacle` 对整条轨迹检查致命/内切膨胀障碍；路径评分允许绕开原路径附近的临时障碍。全局地图也接收实时障碍，NavFn 可随行为树的周期规划更新绕行路径；没有可行轨迹时控制失败并停车/进入恢复。
+`config/nav2_params.yaml` 使用 `RotationShimController` 包装 DWB。当新路径的初始方向与
+车头方向相差至少 0.785 rad（45°）时，控制器先执行带碰撞预测的原地转向；角差降至
+0.35 rad 后再交给 DWB。DWB 每秒评估 20 次候选速度及未来 2.5 s 的轨迹。
+`BaseObstacle` 对整条轨迹检查致命/内切膨胀障碍；路径评分允许绕开原路径附近的临时
+障碍。全局地图也接收实时障碍，NavFn 可随行为树的周期规划更新绕行路径；没有可行
+轨迹时控制失败并停车/进入恢复。
 
 | 默认参数 | 数值 | 用途 |
 |---|---|---|
@@ -158,13 +163,13 @@ ros2 topic pub --once /vector/navigation/request_region std_msgs/msg/String \
 
 仅运行原有客户端时使用 `start_nav2:=false`。该模式不会启动 AMCL、Nav2、RViz 或限速器。
 
-## 五点顺序导航
+## 九点顺序导航
 
 `sequential_waypoint_navigator` 按 `config/navigation.yaml` 中的 `route` 顺序，
-逐个向 Nav2 的 `/navigate_to_pose` action 发送 `regions.yaml` 中的位姿。只有当前
-目标返回成功后才开启相机识别；识别服务确认开启后等待至少 5 秒，随后关闭相机，
-服务确认关闭后才发送下一个目标。导航、开启或关闭任一步失败都会停止序列，并
-尽力关闭相机，不会跳过失败点。
+逐个向 Nav2 的 `/navigate_to_pose` action 发送 `regions.yaml` 中的位姿。当前
+`manage_camera` 默认为 `false`，因此目标成功后按 `wait_seconds` 等待；当前配置为
+2.0 秒，随后发送下一个目标，不执行其他到点操作。导航失败时停止序列，不会跳过
+失败点。
 
 为防止普通导航启动时机器人意外运动，此功能默认关闭。确认仿真和定位已经就绪后
 显式启动：
@@ -180,8 +185,9 @@ ros2 launch vector_rosbot_navigation navigation.launch.py \
 ros2 topic echo /vector/navigation/sequence_status
 ```
 
-状态依次为 `ready`、`started`、`arrived`，完成全部五点后为 `complete`。
-到点扫描期间还会依次发布 `camera_on` 和 `camera_off`。完整仿真、视觉和导航可用
+状态依次为 `ready`、`started`、`arrived`，完成全部九点后为 `complete`。
+仅当显式设置 `manage_camera:=true` 时，到点期间才会发布 `camera_on` 和
+`camera_off`。完整仿真、视觉和导航可用
 统一入口启动：
 
 ```bash

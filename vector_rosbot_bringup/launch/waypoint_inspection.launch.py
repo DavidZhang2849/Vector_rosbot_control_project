@@ -1,7 +1,7 @@
 """Start Gazebo, RViz and continuous YOLO perception, then wait for the operator.
 
 This launch deliberately does **not** start the waypoint navigator. Once Gazebo,
-Nav2, RViz and the perception nodes are up, start the five-waypoint inspection
+Nav2, RViz and the perception nodes are up, start the nine-waypoint inspection
 by hand in another terminal:
 
     ros2 run vector_rosbot_navigation sequential_waypoint_navigator \
@@ -66,7 +66,7 @@ def generate_launch_description() -> LaunchDescription:
                 "start_waypoint_sequence",
                 default_value="false",
                 description=(
-                    "Keep this false to start the five-waypoint navigator by "
+                    "Keep this false to start the nine-waypoint navigator by "
                     "hand with 'ros2 run vector_rosbot_navigation "
                     "sequential_waypoint_navigator' once Nav2 is active."
                 ),
