@@ -21,9 +21,11 @@ from vector_rosbot_manipulation.manual_minimal_pick import (
     TopMotionOption,
     contacting_target_fingers,
     gazebo_collision_matches_model,
+    gripper_pressure_is_applied,
     gripper_position_is_stable,
     grasp_is_verified,
     model_gripper_contact_position,
+    model_gripper_pressure_target,
     with_allowed_collision_pair,
 )
 
@@ -298,22 +300,51 @@ def test_target_contact_filter_uses_only_the_two_finger_collision_links():
 
 
 @pytest.mark.parametrize(
-    ("stalled", "reached_goal", "position", "stable", "contacts", "expected"),
+    (
+        "stalled",
+        "reached_goal",
+        "position",
+        "measured_effort",
+        "stable",
+        "contacts",
+        "expected",
+    ),
     [
         (
             True,
             False,
             -0.004,
+            -3.0,
             True,
             {"gripper_left_link", "gripper_right_link"},
             True,
         ),
-        # Measured stability is authoritative even if a controller reports the
-        # contact-blocked target as reached instead of setting stalled.
+        # Reaching or passing the target removes the position-loop error, so a
+        # stable position alone is not evidence of sustained squeeze pressure.
         (
             False,
             True,
             -0.006,
+            -3.0,
+            True,
+            {"gripper_left_link", "gripper_right_link"},
+            False,
+        ),
+        (
+            True,
+            False,
+            -0.004,
+            -3.0,
+            False,
+            {"gripper_left_link", "gripper_right_link"},
+            False,
+        ),
+        (True, False, -0.004, -3.0, True, {"gripper_left_link"}, False),
+        (
+            False,
+            True,
+            -0.004,
+            -3.0,
             True,
             {"gripper_left_link", "gripper_right_link"},
             True,
@@ -322,15 +353,7 @@ def test_target_contact_filter_uses_only_the_two_finger_collision_links():
             True,
             False,
             -0.004,
-            False,
-            {"gripper_left_link", "gripper_right_link"},
-            False,
-        ),
-        (True, False, -0.004, True, {"gripper_left_link"}, False),
-        (
-            False,
-            True,
-            -0.004,
+            -0.2,
             True,
             {"gripper_left_link", "gripper_right_link"},
             False,
@@ -338,7 +361,13 @@ def test_target_contact_filter_uses_only_the_two_finger_collision_links():
     ],
 )
 def test_verified_grasp_requires_two_sided_stable_pressure(
-    stalled, reached_goal, position, stable, contacts, expected
+    stalled,
+    reached_goal,
+    position,
+    measured_effort,
+    stable,
+    contacts,
+    expected,
 ):
     result = GripperMotionResult(
         position=position,
@@ -353,8 +382,20 @@ def test_verified_grasp_requires_two_sided_stable_pressure(
         ("gripper_left_link", "gripper_right_link"),
         position_stable=stable,
         pressure_target=-0.005,
-        pressure_tolerance=0.0002,
+        measured_effort=measured_effort,
+        minimum_pressure_error=0.0005,
+        minimum_holding_effort=1.0,
     ) is expected
+
+
+def test_gripper_pressure_requires_both_loaded_error_and_measured_effort():
+    assert gripper_pressure_is_applied(-0.004, -0.005, -3.0, 0.0005, 1.0)
+    assert not gripper_pressure_is_applied(
+        -0.0048, -0.005, -3.0, 0.0005, 1.0
+    )
+    assert not gripper_pressure_is_applied(
+        -0.004, -0.005, -0.2, 0.0005, 1.0
+    )
 
 
 def test_gripper_position_stability_requires_full_quiet_window():
@@ -368,11 +409,31 @@ def test_gripper_position_stability_requires_full_quiet_window():
 
 
 def test_model_radius_sets_gripper_contact_position():
-    # A 66 mm can has radius 33 mm.  At q=0 each jaw inner face is
-    # 17.7 mm from centre, so expected contact is q=15.3 mm.
-    assert model_gripper_contact_position(0.066, 0.0177) == pytest.approx(
-        0.0153
+    # A 66 mm can has radius 33 mm.  At the actual TCP fingertip section,
+    # each jaw inner face is 42 mm from centre at q=0, so expected contact is
+    # q = 33 - 42 = -9 mm.
+    assert model_gripper_contact_position(0.066, 0.042) == pytest.approx(
+        -0.009
     )
+
+
+def test_pressure_target_always_reaches_model_radius_then_squeezes():
+    expected_contact = -0.009
+    deepest_search = -0.015
+
+    # Early irregular-mesh contact still closes to the radius-derived target.
+    assert model_gripper_pressure_target(
+        expected_contact, 0.0, 0.003, deepest_search
+    ) == pytest.approx(expected_contact)
+    # Contact at the expected radius adds the configured pressure travel.
+    assert model_gripper_pressure_target(
+        expected_contact, expected_contact, 0.003, deepest_search
+    ) == pytest.approx(-0.012)
+    # A late contact is allowed to load the fingers, but never passes the
+    # object-specific deepest search bound.
+    assert model_gripper_pressure_target(
+        expected_contact, -0.014, 0.003, deepest_search
+    ) == pytest.approx(deepest_search)
 
 
 @pytest.mark.parametrize(

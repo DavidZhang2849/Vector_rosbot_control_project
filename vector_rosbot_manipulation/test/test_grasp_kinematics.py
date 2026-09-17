@@ -313,9 +313,9 @@ def test_sim_gripper_has_physical_contact_sensors():
 
 def test_sim_right_gripper_joint_is_registered_as_mimic():
     root = ET.fromstring(_generated_manipulation_urdf())
-    ros2_control = root.find("ros2_control")
     right_joint = next(
         joint
+        for ros2_control in root.findall("ros2_control")
         for joint in ros2_control.findall("joint")
         if joint.get("name") == "gripper_right_joint"
     )

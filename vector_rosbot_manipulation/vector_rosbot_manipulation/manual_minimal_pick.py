@@ -121,7 +121,9 @@ def grasp_is_verified(
     *,
     position_stable: bool,
     pressure_target: float,
-    pressure_tolerance: float,
+    measured_effort: float,
+    minimum_pressure_error: float,
+    minimum_holding_effort: float,
 ) -> bool:
     """Verify sustained contact after commanding model-derived squeeze.
 
@@ -133,14 +135,45 @@ def grasp_is_verified(
     """
 
     controller_succeeded = result.stalled or result.reached_goal
-    pressure_applied = result.stalled or result.position <= (
-        pressure_target + pressure_tolerance
+    pressure_applied = gripper_pressure_is_applied(
+        result.position,
+        pressure_target,
+        measured_effort,
+        minimum_pressure_error,
+        minimum_holding_effort,
     )
     return (
         controller_succeeded
         and position_stable
         and pressure_applied
         and set(required_finger_links).issubset(contact_links)
+    )
+
+
+def gripper_pressure_is_applied(
+    measured_position: float,
+    pressure_target: float,
+    measured_effort: float,
+    minimum_pressure_error: float,
+    minimum_holding_effort: float,
+) -> bool:
+    """Return true only while the position loop is physically loaded.
+
+    A stalled action result alone does not prove that the jaws still squeeze
+    the object.  A loaded position controller has both a remaining closing
+    error (the object blocks the requested target) and non-trivial measured
+    joint effort.  Requiring both prevents a reached, unloaded setpoint from
+    being mistaken for grasp pressure.
+    """
+
+    if minimum_pressure_error < 0.0 or minimum_holding_effort < 0.0:
+        raise ValueError("pressure thresholds must be non-negative")
+    return (
+        math.isfinite(measured_position)
+        and math.isfinite(pressure_target)
+        and math.isfinite(measured_effort)
+        and measured_position - pressure_target >= minimum_pressure_error
+        and abs(measured_effort) >= minimum_holding_effort
     )
 
 
@@ -171,6 +204,35 @@ def model_gripper_contact_position(
     if grasp_width <= 0.0 or zero_position_half_gap < 0.0:
         raise ValueError("grasp width must be positive and half-gap non-negative")
     return grasp_width / 2.0 - zero_position_half_gap
+
+
+def model_gripper_pressure_target(
+    expected_contact_position: float,
+    observed_contact_position: float,
+    pressure_travel: float,
+    deepest_search_position: float,
+) -> float:
+    """Choose a loaded target after contact using decreasing-close joints.
+
+    The model-derived contact position is the minimum required closure.  An
+    early mesh contact must not stop before that position.  The target then
+    continues inward by ``pressure_travel``, bounded only by the deepest safe
+    position derived from the same object's geometry.
+    """
+
+    if pressure_travel <= 0.0:
+        raise ValueError("pressure travel must be positive")
+    if deepest_search_position > expected_contact_position:
+        raise ValueError(
+            "deepest search position must not be more open than contact"
+        )
+    return max(
+        deepest_search_position,
+        min(
+            expected_contact_position,
+            observed_contact_position - pressure_travel,
+        ),
+    )
 
 
 def gazebo_collision_matches_model(collision_name: str, model_name: str) -> bool:
@@ -320,6 +382,8 @@ class ManualMinimalPick(Node):
         self._joint_positions: dict[str, float] = {}
         self._gripper_joint_sample_sequence = 0
         self._gripper_joint_received_at = 0.0
+        self._gripper_joint_effort: float | None = None
+        self._gripper_joint_effort_received_at = 0.0
         self._gazebo_contact_lock = threading.Lock()
         self._gazebo_contact_hits: dict[
             str, dict[str, tuple[float, float]]
@@ -328,6 +392,8 @@ class ManualMinimalPick(Node):
         }
         self._gazebo_target_model_name: str | None = None
         self._gripper_hold_position: float | None = None
+        self._gripper_hold_last_valid_at = 0.0
+        self._gripper_hold_loss_announced = False
         self._odom_speed: tuple[float, float, float] | None = None
         self._odom_received_at = 0.0
         self._detection_condition = threading.Condition()
@@ -476,13 +542,23 @@ class ManualMinimalPick(Node):
             # After both fingers first touch, keep commanding a smaller target
             # and prove that measured position no longer changes before lift.
             "gripper_post_contact_hold_time": 1.20,
-            "gripper_post_contact_timeout": 4.0,
+            "gripper_post_contact_timeout": 8.0,
             "gripper_stability_window": 0.50,
             "gripper_position_stability_tolerance": 0.0002,
-            # At q=0 the doubled gripper's inner faces are each 17.7 mm from
-            # its centre: 42 mm joint origin minus 24.3 mm mesh inner extent.
-            # Therefore model radius r predicts contact at q=r-0.0177.
-            "gripper_zero_position_half_gap": 0.0177,
+            # Sustained squeeze must leave at least 0.5 mm of closing error and
+            # produce at least 1 N of measured prismatic-joint effort.  This is
+            # the physical-pressure check; the GripperCommand result's effort
+            # field is only the requested maximum and is not used as evidence.
+            "gripper_minimum_pressure_error": 0.0005,
+            "gripper_minimum_holding_effort": 1.0,
+            # During lift/return, tolerate only short contact-message gaps.
+            "gripper_hold_contact_loss_timeout": 0.35,
+            # At the actual end_effector/TCP cross-section, the doubled
+            # fingers' inner pads are approximately centred on their joints.
+            # The q=0 half-gap is therefore the 42 mm joint-origin offset.
+            # The old 17.7 mm value used a global STL bound near the palm and
+            # stopped model-based search well before fingertip contact.
+            "gripper_zero_position_half_gap": 0.0420,
             # Search at most 6 mm past predicted contact to absorb perception
             # and mesh-bound error, then squeeze 3 mm past first two-sided
             # physical contact and retain that command throughout carry.
@@ -513,11 +589,19 @@ class ManualMinimalPick(Node):
             self.declare_parameter(name, value)
 
     def _on_joint_state(self, message: JointState) -> None:
-        for name, position in zip(message.name, message.position):
+        now = time.monotonic()
+        for index, (name, position) in enumerate(
+            zip(message.name, message.position)
+        ):
             self._joint_positions[name] = float(position)
             if name == self.GRIPPER_JOINT_NAME:
                 self._gripper_joint_sample_sequence += 1
-                self._gripper_joint_received_at = time.monotonic()
+                self._gripper_joint_received_at = now
+                if index < len(message.effort):
+                    effort = float(message.effort[index])
+                    if math.isfinite(effort):
+                        self._gripper_joint_effort = effort
+                        self._gripper_joint_effort_received_at = now
 
     def _on_gazebo_contacts(
         self, message: GazeboContacts, finger_link: str
@@ -1441,9 +1525,19 @@ class ManualMinimalPick(Node):
             + (f"; last failures: {detail}" if detail else "")
         )
 
-    def _execute_plans(self, plans: Sequence[PlannedSegment]) -> None:
+    def _execute_plans(
+        self,
+        plans: Sequence[PlannedSegment],
+        *,
+        monitor_grasp: bool = False,
+    ) -> None:
         timeout = float(self.get_parameter("stage_timeout").value)
+        monitor_period = float(
+            self.get_parameter("gripper_contact_poll_period").value
+        )
         for plan in plans:
+            if monitor_grasp:
+                self._verify_gripper_hold_during_motion()
             goal = ExecuteTrajectory.Goal()
             goal.trajectory = plan.trajectory
             try:
@@ -1456,12 +1550,37 @@ class ManualMinimalPick(Node):
                 raise ExecutionFailure(str(error)) from error
             if not handle.accepted:
                 raise ExecutionFailure(f"MoveIt rejected {plan.label} execution")
+            result_future = handle.get_result_async()
             try:
-                wrapped = self._wait_future(
-                    handle.get_result_async(), timeout, f"execute {plan.label}"
-                )
+                if monitor_grasp:
+                    deadline = time.monotonic() + timeout
+                    while not result_future.done():
+                        self._verify_gripper_hold_during_motion()
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0.0:
+                            handle.cancel_goal_async()
+                            raise PlanningFailure(
+                                f"execute {plan.label} timed out after "
+                                f"{timeout:.1f} seconds"
+                            )
+                        time.sleep(min(monitor_period, remaining))
+                    exception = result_future.exception()
+                    if exception is not None:
+                        raise PlanningFailure(
+                            f"execute {plan.label} failed: {exception}"
+                        )
+                    wrapped = result_future.result()
+                    self._verify_gripper_hold_during_motion()
+                else:
+                    wrapped = self._wait_future(
+                        result_future, timeout, f"execute {plan.label}"
+                    )
             except PlanningFailure as error:
                 raise ExecutionFailure(str(error)) from error
+            except ExecutionFailure:
+                if not result_future.done():
+                    handle.cancel_goal_async()
+                raise
             code = wrapped.result.error_code.val
             if wrapped.status != GoalStatus.STATUS_SUCCEEDED or code != 1:
                 name = self.error_names.get(code, "UNKNOWN")
@@ -1538,7 +1657,107 @@ class ManualMinimalPick(Node):
         result = self._finish_gripper_command(result_future, closing)
         if not closing:
             self._gripper_hold_position = None
+            self._gripper_hold_last_valid_at = 0.0
+            self._gripper_hold_loss_announced = False
         return result
+
+    def _measured_gripper_pressure_state(self) -> tuple[float, float]:
+        """Return fresh measured position and effort for pressure checks."""
+
+        poll_period = float(
+            self.get_parameter("gripper_contact_poll_period").value
+        )
+        maximum_age = max(poll_period * 4.0, 0.5)
+        now = time.monotonic()
+        position = self._joint_positions.get(self.GRIPPER_JOINT_NAME)
+        if (
+            position is None
+            or now - self._gripper_joint_received_at > maximum_age
+        ):
+            raise ExecutionFailure(
+                "cannot verify gripper pressure from stale joint position"
+            )
+        effort = self._gripper_joint_effort
+        if (
+            effort is None
+            or now - self._gripper_joint_effort_received_at > maximum_age
+        ):
+            raise ExecutionFailure(
+                "cannot verify gripper pressure without fresh measured effort"
+            )
+        return float(position), float(effort)
+
+    def _gripper_hold_observation(
+        self,
+    ) -> tuple[bool, set[str], float, float]:
+        """Observe whether the verified squeeze is still physically loaded."""
+
+        if self._gripper_hold_position is None:
+            raise ExecutionFailure(
+                "cannot monitor grasp without a retained pressure target"
+            )
+        if bool(
+            self.get_parameter("gripper_require_gazebo_contacts").value
+        ):
+            contacts, unused_depths = self._gazebo_target_finger_contacts()
+        else:
+            # Real hardware has no Gazebo contact stream.  The close phase has
+            # already checked MoveIt geometry; during carry, retain the actual
+            # position-error plus joint-effort requirements.
+            contacts = set(self.GRIPPER_CONTACT_LINKS)
+        position, effort = self._measured_gripper_pressure_state()
+        pressure_applied = gripper_pressure_is_applied(
+            position,
+            self._gripper_hold_position,
+            effort,
+            float(
+                self.get_parameter("gripper_minimum_pressure_error").value
+            ),
+            float(
+                self.get_parameter("gripper_minimum_holding_effort").value
+            ),
+        )
+        valid = set(self.GRIPPER_CONTACT_LINKS).issubset(contacts) and pressure_applied
+        return valid, contacts, position, effort
+
+    def _verify_gripper_hold_during_motion(self) -> None:
+        """Abort carry if actual contact or squeeze pressure is lost."""
+
+        valid, contacts, position, effort = self._gripper_hold_observation()
+        now = time.monotonic()
+        if valid:
+            self._gripper_hold_last_valid_at = now
+            self._gripper_hold_loss_announced = False
+            return
+
+        grace = float(
+            self.get_parameter("gripper_hold_contact_loss_timeout").value
+        )
+        if grace < 0.0:
+            raise ExecutionFailure(
+                "gripper_hold_contact_loss_timeout cannot be negative"
+            )
+        elapsed = now - self._gripper_hold_last_valid_at
+        missing = set(self.GRIPPER_CONTACT_LINKS) - contacts
+        detail = (
+            "missing contacts=" + ", ".join(sorted(missing))
+            if missing
+            else "holding pressure below threshold"
+        )
+        if elapsed <= grace:
+            if not self._gripper_hold_loss_announced:
+                self.get_logger().warning(
+                    "夹持监控检测到瞬时失压，等待短暂恢复："
+                    f"{detail}（position={position:.5f}, effort={effort:.3f}）。"
+                )
+                self._gripper_hold_loss_announced = True
+            return
+        raise ExecutionFailure(
+            "抬升过程中夹持失效，已停止轨迹："
+            f"{detail} 持续 {elapsed:.2f} 秒"
+            f"（position={position:.5f}, effort={effort:.3f}, "
+            f"hold_target={self._gripper_hold_position:.5f}）"
+        )
 
     def _collision_robot_state(self) -> RobotState:
         """Snapshot the measured arm and gripper joints for collision checks."""
@@ -1621,6 +1840,12 @@ class ManualMinimalPick(Node):
         stability_tolerance = float(
             self.get_parameter("gripper_position_stability_tolerance").value
         )
+        minimum_pressure_error = float(
+            self.get_parameter("gripper_minimum_pressure_error").value
+        )
+        minimum_holding_effort = float(
+            self.get_parameter("gripper_minimum_holding_effort").value
+        )
         zero_position_half_gap = float(
             self.get_parameter("gripper_zero_position_half_gap").value
         )
@@ -1649,6 +1874,14 @@ class ManualMinimalPick(Node):
         if stability_tolerance < 0.0:
             raise ExecutionFailure(
                 "gripper position stability tolerance cannot be negative"
+            )
+        if minimum_pressure_error <= 0.0:
+            raise ExecutionFailure(
+                "gripper_minimum_pressure_error must be positive"
+            )
+        if minimum_holding_effort <= 0.0:
+            raise ExecutionFailure(
+                "gripper_minimum_holding_effort must be positive"
             )
         if zero_position_half_gap < 0.0:
             raise ExecutionFailure(
@@ -1696,6 +1929,7 @@ class ManualMinimalPick(Node):
         latest_contacts: set[str] = set()
         latest_contact_depths: dict[str, float] = {}
         latest_position = current_position
+        latest_effort = 0.0
         last_result = None
         last_position_sample_sequence = -1
         pressure_target = None
@@ -1709,6 +1943,7 @@ class ManualMinimalPick(Node):
             nonlocal last_position_sample_sequence
             nonlocal latest_contact_depths
             nonlocal latest_contacts
+            nonlocal latest_effort
             nonlocal latest_position
             nonlocal pressure_target
             nonlocal two_sided_contact_since
@@ -1732,18 +1967,9 @@ class ManualMinimalPick(Node):
                 latest_contact_depths = {}
                 contact_source = "MoveIt 几何"
             now = time.monotonic()
-            position = self._joint_positions.get(self.GRIPPER_JOINT_NAME)
-            if position is None:
-                raise ExecutionFailure(
-                    "cannot verify gripper closure without its measured "
-                    "position"
-                )
-            maximum_sample_age = max(poll_period * 4.0, 0.5)
-            if now - self._gripper_joint_received_at > maximum_sample_age:
-                raise ExecutionFailure(
-                    "cannot verify gripper closure from stale joint states"
-                )
-            latest_position = float(position)
+            latest_position, latest_effort = (
+                self._measured_gripper_pressure_state()
+            )
 
             if latest_contacts:
                 if first_contact_at is None:
@@ -1761,9 +1987,17 @@ class ManualMinimalPick(Node):
                     pressure_basis = min(
                         commanded_position, latest_position
                     )
-                    pressure_target = max(
+                    # The model radius is a mandatory minimum closure, not a
+                    # stopping point.  Even if an irregular mesh touches one
+                    # or both fingers early, first command at least the
+                    # radius-derived contact position, then add the requested
+                    # squeeze travel.  ``model_search_floor`` remains only the
+                    # deepest permitted target for this object.
+                    pressure_target = model_gripper_pressure_target(
+                        expected_contact_position,
+                        pressure_basis,
+                        pressure_travel,
                         model_search_floor,
-                        pressure_basis - pressure_travel,
                     )
                     depth_text = ", ".join(
                         f"{link}={depth * 1000.0:.2f} mm"
@@ -1858,18 +2092,52 @@ class ManualMinimalPick(Node):
                 self.GRIPPER_CONTACT_LINKS,
                 position_stable=position_stable,
                 pressure_target=pressure_target,
-                pressure_tolerance=stability_tolerance,
+                measured_effort=latest_effort,
+                minimum_pressure_error=minimum_pressure_error,
+                minimum_holding_effort=minimum_holding_effort,
             ):
                 self._gripper_hold_position = pressure_target
+                self._gripper_hold_last_valid_at = time.monotonic()
+                self._gripper_hold_loss_announced = False
                 self.get_logger().info(
                     "抓取验证通过：Gazebo 确认左右夹爪持续接触目标，且"
-                    f"连续 {hold_time:.2f} 秒内关节已稳定停止"
+                    f"连续 {hold_time:.2f} 秒内关节已稳定停止并保持实测压力"
                     f"（position={latest_position:.5f}, "
                     f"hold_target={pressure_target:.5f}, "
-                    f"effort={last_result.effort:.3f}, "
+                    f"measured_effort={latest_effort:.3f}, "
                     f"controller_stalled={last_result.stalled}）。"
                 )
                 return
+
+            pressure_applied = (
+                pressure_target is not None
+                and gripper_pressure_is_applied(
+                    latest_position,
+                    pressure_target,
+                    latest_effort,
+                    minimum_pressure_error,
+                    minimum_holding_effort,
+                )
+            )
+            # If both fingers remain in contact but the controller reached an
+            # unloaded target, ratchet the target down one more small step.
+            # Never pass the object-radius-derived search floor.
+            if (
+                pressure_target is not None
+                and required_contacts.issubset(latest_contacts)
+                and not pressure_applied
+                and pressure_target > model_search_floor + stability_tolerance
+            ):
+                previous_target = pressure_target
+                pressure_target = max(
+                    model_search_floor, pressure_target - close_step
+                )
+                two_sided_contact_since = None
+                stable_samples.clear()
+                self.get_logger().info(
+                    "双侧接触仍在但实测压力不足；将保持目标从 "
+                    f"{previous_target:.5f} 加深至 {pressure_target:.5f}。"
+                )
 
             # Never search past the floor derived from this object's radius.
             # No contact at that point means the observed pose and the Gazebo
@@ -1911,6 +2179,7 @@ class ManualMinimalPick(Node):
             f"抓取验证失败：{reason}；禁止抬升"
             f"（position={latest_position:.5f}, "
             f"model_floor={model_search_floor:.5f}, "
+            f"measured_effort={latest_effort:.3f}, "
             f"controller_stalled={last_result.stalled}）。"
         )
 
@@ -2191,7 +2460,25 @@ class ManualMinimalPick(Node):
             "开始抬升：gripper_controller 将持续保持闭合位置目标 "
             f"{self._gripper_hold_position:.5f}，直到完整抬升和返回结束。"
         )
-        self._execute_plans(carry_plans)
+        try:
+            self._execute_plans(carry_plans, monitor_grasp=True)
+        except ExecutionFailure:
+            # Do not leave a stale MoveIt attachment or a closed gripper after
+            # physical contact/pressure is lost in mid-carry.
+            self._detach_target()
+            try:
+                self._command_gripper(
+                    float(
+                        self.get_parameter("gripper_open_position").value
+                    ),
+                    False,
+                )
+            except ExecutionFailure as cleanup_error:
+                self.get_logger().warning(
+                    "夹持失效后无法重新张开夹爪："
+                    f"{cleanup_error}"
+                )
+            raise
         self._detach_target()
         self._command_gripper(
             float(self.get_parameter("gripper_open_position").value), False

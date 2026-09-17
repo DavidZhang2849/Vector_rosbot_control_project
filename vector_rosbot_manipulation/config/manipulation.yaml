@@ -125,12 +125,22 @@ manual_minimal_pick:
     # 双侧接触后继续尝试闭合至少 1.2 s。只有最近 0.5 s 的实测关节位置波动
     # 不超过 0.2 mm，才允许抬升。
     gripper_post_contact_hold_time: 1.20
-    gripper_post_contact_timeout: 4.0
+    # 留出足够时间完成“双侧接触 -> 逐步加深目标 -> 压力稳定”过程；该超时
+    # 从第一次接触开始计时，过短会在控制器第二次 stall 验证前提前失败。
+    gripper_post_contact_timeout: 8.0
     gripper_stability_window: 0.50
     gripper_position_stability_tolerance: 0.0002
-    # q=0 时单侧内表面离中心 17.7 mm。物体模型半径 r 对应的理论接触位置
-    # 为 q=r-0.0177；允许再搜索 6 mm，双侧实接触后再压紧 3 mm。
-    gripper_zero_position_half_gap: 0.0177
+    # 不能只依据 GripperCommand 的 stalled 标志。物体必须让实测位置至少比
+    # 保持目标大 0.5 mm，并让 prismatic joint effort 持续达到 1 N，才算真正
+    # 施压。抬升/返回全程同样检查；接触消息丢失超过 0.35 s 立即中止轨迹。
+    gripper_minimum_pressure_error: 0.0005
+    gripper_minimum_holding_effort: 1.0
+    gripper_hold_contact_loss_timeout: 0.35
+    # 真实抓取截面位于 end_effector/TCP 指尖处；该位置 q=0 的单侧内表面
+    # 离中心约 42 mm。17.7 mm 是夹爪根部 STL 的全局最内侧点，不能用于指尖
+    # 抓取换算。物体半径 r 的理论接触位置为 q=r-0.042；允许再搜索 6 mm，
+    # 双侧实接触后再压紧 3 mm。
+    gripper_zero_position_half_gap: 0.0420
     gripper_model_contact_search_travel: 0.006
     gripper_pressure_travel: 0.003
     # Expanded rosbot_xl manipulation URDF dimensions used by analytic IK.
