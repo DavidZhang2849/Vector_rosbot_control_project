@@ -6,11 +6,9 @@ rgbd_yolo_node:
     # here: a node-scoped entry shadows the launch-provided wildcard value.
     device: cpu
     image_size: 640
-    # Precision first: the team weights score the real tabletop objects at
-    # 0.95-0.99 from the scan poses, while every tabletop/leg-gap false
-    # positive measured in example.world stays at or below 0.60. The inclusive
-    # boundary matches object_counter.minimum_confidence in perception.yaml.
-    confidence_threshold: 0.65
+    # Precision first: real tabletop objects normally score 0.95+ from both
+    # views. Keep only >=0.90 candidates and match the counter threshold.
+    confidence_threshold: 0.90
     target_classes:
       - apple
       - banana

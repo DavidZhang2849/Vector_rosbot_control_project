@@ -155,7 +155,20 @@ controller_server:
       xy_goal_tolerance: 0.15
       yaw_goal_tolerance: 0.05
     FollowPath:
-      plugin: dwb_core::DWBLocalPlanner
+      # DWB has no initial path-alignment state: for a new path beginning
+      # behind the robot it can prefer a zero-velocity trajectory. The shim
+      # performs a collision-checked in-place turn first, then hands the path
+      # back to the unchanged DWB controller.
+      plugin: nav2_rotation_shim_controller::RotationShimController
+      primary_controller: dwb_core::DWBLocalPlanner
+      forward_sampling_distance: 0.5
+      angular_dist_threshold: 0.785
+      angular_disengage_threshold: 0.35
+      rotate_to_heading_angular_vel: 0.5
+      max_angular_accel: 0.6
+      simulate_ahead_time: 2.0
+      rotate_to_goal_heading: false
+      closed_loop: true
       trajectory_generator_name: dwb_plugins::StandardTrajectoryGenerator
       debug_trajectory_details: false
       publish_local_plan: true
@@ -234,7 +247,7 @@ local_costmap:
       inflation_layer:
         plugin: nav2_costmap_2d::InflationLayer
         cost_scaling_factor: 3.0
-        inflation_radius: 0.7
+        inflation_radius: 0.6
       static_layer:
         plugin: nav2_costmap_2d::StaticLayer
         map_topic: /map
@@ -331,7 +344,7 @@ global_costmap:
       inflation_layer:
         plugin: nav2_costmap_2d::InflationLayer
         cost_scaling_factor: 3.0
-        inflation_radius: 0.7
+        inflation_radius: 0.6
       always_send_full_costmap: true
       footprint_padding: 0.05
       transform_tolerance: 0.3

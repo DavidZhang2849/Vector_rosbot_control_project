@@ -1,6 +1,6 @@
 """Navigate through verified named poses, dwelling between Nav2 goals.
 
-The five-waypoint inspection keeps the RGB-D camera and the YOLO detector
+The nine-waypoint inspection keeps the RGB-D camera and the YOLO detector
 enabled for the whole run, so by default this node never touches the
 ``/vector/perception/set_enabled`` gate. Set ``manage_camera:=true`` to restore
 the old per-waypoint open/close behaviour.
@@ -86,6 +86,11 @@ def load_verified_route(
     return frame_id, selected
 
 
+def nonnegative_wait_seconds(value: Any) -> float:
+    """Accept the configured dwell duration without imposing an old 5 s floor."""
+    return max(0.0, float(value))
+
+
 class SequentialWaypointNavigator(Node):
     """Send one NavigateToPose goal at a time in a fixed, verified order."""
 
@@ -103,7 +108,7 @@ class SequentialWaypointNavigator(Node):
 
         self.declare_parameter("regions_file", "")
         self.declare_parameter("route", DEFAULT_ROUTE)
-        self.declare_parameter("wait_seconds", 5.0)
+        self.declare_parameter("wait_seconds", 2.0)
         self.declare_parameter("navigate_action", "/navigate_to_pose")
         self.declare_parameter(
             "status_topic", "/vector/navigation/sequence_status"
@@ -130,8 +135,8 @@ class SequentialWaypointNavigator(Node):
             )
 
         self.route = [str(name) for name in self.get_parameter("route").value]
-        self.wait_seconds = max(
-            5.0, float(self.get_parameter("wait_seconds").value)
+        self.wait_seconds = nonnegative_wait_seconds(
+            self.get_parameter("wait_seconds").value
         )
         self.manage_camera = bool(self.get_parameter("manage_camera").value)
         self.maximum_goal_retries = max(

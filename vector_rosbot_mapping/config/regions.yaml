@@ -8,7 +8,7 @@ regions:
     verified: true
   living_room_scantable_1.1:
     position: [-3.288081407546997, -1.3631197214126587, 0.0]
-    orientation: [0.0, 0.0, -1.3631197214126587, 0.9987639693370274]
+    orientation: [0.0, 0.0, 0.1435669436947845, 0.9896406078360662]
     verified: true
   living_room_scantable_1.2:
     position: [-3.310032367706299, -0.5963559150695801, 0.0]
@@ -18,7 +18,7 @@ regions:
     position: [-3.310032367706299, -0.5963559150695801, 0.0]
     orientation: [0.0, 0.0, 0.20531046141230744, 0.9786968960994336]
     verified: true
-    living_room_scantable_2.2:
+  living_room_scantable_2.2:
     position: [-2.2816367149353027, 0.7883238792419434, 0.0]
     orientation: [0.0, 0.0, -0.7000006251121191, 0.7141422301213131]
     verified: true
@@ -26,7 +26,7 @@ regions:
     position: [-2.380591630935669, 1.3686562776565552, 0.0]
     orientation: [0.0, 0.0, 0.21034694307891091, 0.9776268017691401]
     verified: true
-    living_room_scantable_3.2:
+  living_room_scantable_3.2:
     position: [-0.14133355021476746, 1.0155338048934937, 0.0]
     orientation: [0.0, 0.0, 0.9090783699369301, 0.4166251520405531]
     verified: true

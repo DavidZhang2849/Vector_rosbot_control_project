@@ -221,9 +221,8 @@ class RgbdYoloNode(Node):
         self.declare_parameter("model_path", "")
         self.declare_parameter("device", "cpu")
         self.declare_parameter("image_size", 512)
-        # Matches config/yolo_tf_debug.yaml; the tuning measured all table
-        # false positives at <= 0.60 and every real object at >= 0.95.
-        self.declare_parameter("confidence_threshold", 0.65)
+        # Matches config/yolo_tf_debug.yaml; real objects normally score 0.95+.
+        self.declare_parameter("confidence_threshold", 0.90)
         self.declare_parameter("target_classes", ["apple", "banana", "bowl"])
         self.declare_parameter("rgb_topic", "/overhead_camera/color/image_raw")
         self.declare_parameter(

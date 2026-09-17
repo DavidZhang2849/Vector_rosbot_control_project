@@ -11,12 +11,9 @@ object_counter:
     map_frame: map
     # Keep one empty item so ROS 2 infers string[]; the node filters it out.
     target_classes: [""]
-    # Inclusive counter threshold: confidence >= 0.65 enters tracking/counting.
-    # Keep this equal to rgbd_yolo_node.confidence_threshold in
-    # yolo_tf_debug.yaml so a detector change cannot silently admit weaker
-    # candidates here; the measured table/leg-gap false positives stay <= 0.60
-    # while the real tabletop objects score 0.95-0.99.
-    minimum_confidence: 0.65
+    # Inclusive precision-first threshold. Real objects normally score 0.95+
+    # from both views, so only confidence >= 0.90 enters tracking/counting.
+    minimum_confidence: 0.90
     # Maximum map-frame drift when matching the same physical object.
     deduplication_distance: 0.12
     # Require repeated observations before publishing a scoring candidate.
