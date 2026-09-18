@@ -1,10 +1,12 @@
 from pathlib import Path
 
 import pytest
+import rclpy
 import yaml
 
 from vector_rosbot_navigation.sequential_waypoint_navigator import (
     DEFAULT_ROUTE,
+    SequentialWaypointNavigator,
     load_verified_route,
     nonnegative_wait_seconds,
 )
@@ -53,6 +55,25 @@ def test_two_second_dwell_is_not_clamped_to_old_five_second_minimum():
 
     assert wait_seconds == 2.0
     assert nonnegative_wait_seconds(wait_seconds) == 2.0
+
+
+def test_advance_publishes_observation_complete_before_next_goal():
+    rclpy.init()
+    node = SequentialWaypointNavigator()
+    published = []
+    node._publish_status = lambda outcome, detail: published.append((outcome, detail))
+    node._send_current_goal = lambda: None
+    node.current_index = DEFAULT_ROUTE.index("living_room_scantable_4.2")
+
+    try:
+        node._advance()
+        assert published == [
+            ("observation_complete", "living_room_scantable_4.2")
+        ]
+        assert DEFAULT_ROUTE[node.current_index] == "dining_table_approach"
+    finally:
+        node.destroy_node()
+        rclpy.shutdown()
 
 
 def test_rotation_shim_turns_to_paths_that_start_behind_robot():

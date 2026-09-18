@@ -40,7 +40,7 @@ class YoloDetectorBackend:
         model_path: str,
         device: str = "cpu",
         image_size: int = 512,
-        confidence_threshold: float = 0.50,
+        confidence_threshold: float = 0.80,
         target_classes: Sequence[str] | None = None,
         *,
         model: Any | None = None,

@@ -19,6 +19,36 @@ class TabletopValidation:
     hull_area: float = 0.0
 
 
+def distance_relaxed_minimum(
+    depth: float,
+    relaxation_start_depth: float,
+    full_relaxation_depth: float,
+    near_minimum: float,
+    far_minimum: float,
+) -> float:
+    """Linearly relax a minimum threshold only for distant candidates.
+
+    Close candidates retain ``near_minimum``. Between the two configured
+    depths the threshold decreases smoothly, reaching ``far_minimum`` at and
+    beyond ``full_relaxation_depth``. Invalid depth/configuration fails safe by
+    retaining the stricter near threshold.
+    """
+    near = max(0.0, float(near_minimum))
+    far = max(0.0, min(near, float(far_minimum)))
+    values = (depth, relaxation_start_depth, full_relaxation_depth)
+    if not all(math.isfinite(float(value)) for value in values):
+        return near
+    start = float(relaxation_start_depth)
+    end = float(full_relaxation_depth)
+    candidate_depth = float(depth)
+    if candidate_depth <= start:
+        return near
+    if end <= start:
+        return far
+    fraction = min(1.0, (candidate_depth - start) / (end - start))
+    return near + fraction * (far - near)
+
+
 def combined_support_rejection_reason(
     clearance: float | None,
     minimum_clearance: float,
@@ -442,3 +472,209 @@ def validate_tabletop_candidate(
             hull_area,
         )
     return TabletopValidation(None, object_height, inlier_ratio, hull_area)
+
+
+def split_depth_clusters(
+    depths: np.ndarray,
+    separation: float,
+    minimum_pixels: int,
+) -> list[float]:
+    """Return the median depth of every depth cluster separated by ``separation``.
+
+    Samples are sorted and split wherever the gap between consecutive samples
+    exceeds ``separation``. Samples closer than ``separation`` therefore always
+    belong to the same cluster, which is what makes the split independent of
+    which surfaces happen to dominate a neighbourhood.
+    """
+    values = np.sort(np.asarray(depths, dtype=np.float64).reshape(-1))
+    values = values[np.isfinite(values)]
+    required = max(1, int(minimum_pixels))
+    if values.size < required:
+        return []
+    clusters: list[np.ndarray] = []
+    start = 0
+    for index in range(1, values.size):
+        if values[index] - values[index - 1] > separation:
+            clusters.append(values[start:index])
+            start = index
+    clusters.append(values[start:])
+    return [
+        float(np.median(cluster))
+        for cluster in clusters
+        if cluster.size >= required
+    ]
+
+
+def nearest_support_plane_rejection_reason(
+    ring_points: np.ndarray,
+    candidate_point: Sequence[float],
+    expected_up: Sequence[float],
+    reference_depth: float,
+    plane_distance_threshold: float,
+    maximum_tilt_degrees: float,
+    minimum_plane_inliers: int,
+    minimum_plane_inlier_ratio: float,
+    minimum_object_height: float,
+    maximum_object_height: float,
+    minimum_hull_area: float,
+    hull_margin: float,
+    cluster_separation: float,
+    cluster_minimum_pixels: int,
+    ransac_iterations: int = 48,
+) -> str | None:
+    """Validate the candidate against the support plane *nearest* to the camera.
+
+    ``validate_tabletop_candidate`` selects the plane with the most inliers in
+    the sampled neighbourhood. When a second table stands behind the target
+    table, that neighbourhood can contain both table tops; RANSAC may then lock
+    onto the farther one and report a perfectly plausible "object standing on a
+    tabletop" for a box that actually sits metres behind the real table.
+
+    This guard partitions the neighbourhood into depth clusters first and keeps
+    the cluster closest to the camera - the target table is always the nearest
+    supporting surface in front of the robot. The candidate must be valid
+    against that plane, so detections that only fit a farther table are
+    rejected.
+    """
+    if not math.isfinite(reference_depth) or reference_depth <= 0.0:
+        return None
+    points = np.asarray(ring_points, dtype=np.float64)
+    if points.ndim != 2 or points.shape[1:] != (3,):
+        return None
+    clusters = split_depth_clusters(
+        points[:, 2], max(1e-3, float(cluster_separation)),
+        max(1, int(cluster_minimum_pixels)),
+    )
+    if len(clusters) < 2:
+        return None
+    nearer = [depth for depth in clusters if depth < reference_depth]
+    if not nearer:
+        return None
+    nearest_depth = min(nearer)
+    mask = np.abs(points[:, 2] - nearest_depth) <= max(1e-3, float(cluster_separation))
+    if int(np.count_nonzero(mask)) < max(3, int(minimum_plane_inliers)):
+        return None
+    validation = validate_tabletop_candidate(
+        points[mask],
+        candidate_point,
+        expected_up,
+        plane_distance_threshold,
+        maximum_tilt_degrees,
+        minimum_plane_inliers,
+        minimum_plane_inlier_ratio,
+        minimum_object_height,
+        maximum_object_height,
+        minimum_hull_area,
+        hull_margin,
+        ransac_iterations,
+    )
+    if validation.reason is None:
+        return None
+    return (
+        f"nearest support plane ({nearest_depth:.2f}m vs candidate "
+        f"{reference_depth:.2f}m): {validation.reason}"
+    )
+
+
+def penetration_rejection_reason(
+    support_plane: tuple[Sequence[float], Sequence[float]] | None,
+    touchdown_ray: Sequence[float],
+    measured_depth: float,
+    maximum_penetration: float,
+) -> str | None:
+    """Reject a candidate whose contact point lies below its support plane.
+
+    ``touchdown_ray`` points from the camera towards the detection's contact
+    point and ``measured_depth`` is the depth the sensor reports there (depth
+    along the optical axis, as the aligned depth image provides it). The support
+    plane is the target tabletop ``(origin, normal)`` in the same camera frame.
+    Its depth along that ray is what a detection sitting on the table must
+    report:
+
+    * an object standing on the table has ``measured_depth <= plane_depth``
+      (its visible surface is on or in front of the plane);
+    * a box on a table metres behind the target one, seen over the target
+      table's far edge, reports a much larger depth than the ray/plane
+      intersection, i.e. it is "below" the plane by a large margin.
+    """
+    if support_plane is None:
+        return None
+    if not math.isfinite(measured_depth) or measured_depth <= 0.0:
+        return None
+    origin, normal = (np.asarray(part, dtype=np.float64) for part in support_plane)
+    ray = np.asarray(touchdown_ray, dtype=np.float64)
+    if origin.shape != (3,) or normal.shape != (3,) or ray.shape != (3,):
+        return None
+    if not (
+        np.all(np.isfinite(origin))
+        and np.all(np.isfinite(normal))
+        and np.all(np.isfinite(ray))
+    ):
+        return None
+    normal_norm = float(np.linalg.norm(normal))
+    ray_norm = float(np.linalg.norm(ray))
+    if normal_norm <= 0.0 or ray_norm <= 0.0:
+        return None
+    normal = normal / normal_norm
+    ray = ray / ray_norm
+    denominator = float(np.dot(normal, ray))
+    if abs(denominator) < 1e-6:
+        return None
+    distance = float(np.dot(normal, origin)) / denominator
+    if not math.isfinite(distance) or distance <= 0.0:
+        return None
+    # the sensor reports depth along the optical axis, not along the ray
+    plane_depth = distance * float(ray[2])
+    if not math.isfinite(plane_depth) or plane_depth <= 0.0:
+        return None
+    penetration = measured_depth - plane_depth
+    limit = max(0.0, float(maximum_penetration))
+    if penetration > limit:
+        return (
+            f"contact point {penetration:.3f}m behind support plane "
+            f"(measured {measured_depth:.2f}m, plane {plane_depth:.2f}m)"
+        )
+    return None
+
+
+def occlusion_step_rejection_reason(
+    depth_image: np.ndarray,
+    encoding: str,
+    bbox: Sequence[float],
+    object_depth: float,
+    minimum_step: float,
+    minimum_pixels: int = 12,
+) -> str | None:
+    """Reject a candidate whose contact point is occluded by a nearer surface.
+
+    For a detection that really stands on the target table, the image rows just
+    below its contact point show that same table (or its own base), so the depth
+    there is at least the object's depth. A box on a table behind the target one
+    pokes out above the target table's far edge; the rows directly beneath it
+    therefore show the *near* table, which is a large depth step closer.
+    """
+    if depth_image.ndim != 2 or len(bbox) != 4:
+        return None
+    if not math.isfinite(object_depth) or object_depth <= 0.0:
+        return None
+    bounds = clamp_bbox(*bbox, depth_image.shape[1], depth_image.shape[0])
+    if bounds is None:
+        return None
+    left, top, right, bottom = bounds
+    window = depth_to_meters(
+        depth_image[bottom:min(depth_image.shape[0], bottom + max(1, bottom - top)),
+                    left:right],
+        encoding,
+    ).astype(np.float64, copy=False)
+    values = window[np.isfinite(window) & (window > 0.0)]
+    if values.size < max(1, int(minimum_pixels)):
+        return None
+    nearest = float(np.percentile(values, 10.0))
+    step = object_depth - nearest
+    limit = max(0.0, float(minimum_step))
+    if step > limit:
+        return (
+            f"nearer surface {step:.3f}m in front of the contact point "
+            f"(object {object_depth:.2f}m, below {nearest:.2f}m)"
+        )
+    return None

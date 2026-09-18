@@ -56,8 +56,8 @@ ros2 launch vector_rosbot_bringup waypoint_inspection.launch.py \
 
 `yolo_tf_debug.yaml` 默认使用 0.35–1.80 m 有效深度、检测框几何尺寸、支撑环
 深度双峰、局部桌面平面/凸包、支撑面凸起量和地图高度过滤 YOLO 候选。
-`object_counter` 只跟踪置信度大于等于 0.90 的候选，并要求目标在 `map` 平面
-0.12 m 范围内累计观测至少 5 帧后才进入稳定计数。同一空间邻域发生类别抖动时，
+`object_counter` 只跟踪置信度大于等于 0.80 的候选，并要求目标在 `map` 平面
+0.12 m 范围内累计观测至少 3 帧后才进入稳定计数。同一空间邻域发生类别抖动时，
 最终类别、坐标和 Marker 由历次观测中置信度最高的结果决定。相机门控服务为
 `/vector/perception/set_enabled`。
 
@@ -105,7 +105,7 @@ map 坐标 -> 多帧确认 -> 跨位置去重 -> 结果冻结 -> 自动答案 JS
 | 使用观测时间的 TF | `rgbd_yolo_node` 已实现 | 满足 |
 | 只保留裁判发布类别 | YOLO YAML 当前列出全部候选类别 | 不满足 |
 | 跨帧、跨视角只计一次 | `map` 平面 0.12 m 空间去重 | 已接入；漂移不超过 0.12 m 时合并 |
-| 单帧误检不进入计数 | 空间近邻累计至少 5 帧才发布稳定目标 | 满足 |
+| 单帧误检不进入计数 | 空间近邻累计至少 3 帧才发布稳定目标 | 满足 |
 | 未识别类别写空数组 | 组委会保存函数支持 | 尚未接入 |
 | 自动生成 `<group_number>_answer.json` | 没有正式答案导出节点 | 不满足 |
 | 必要时提交四个地图角点 | 没有 corners 配置与导出 | 尚未实现 |
@@ -149,8 +149,8 @@ map 坐标 -> 多帧确认 -> 跨位置去重 -> 结果冻结 -> 自动答案 JS
    `target_frame` 在比赛地图中保持稳定。
 2. 在真实 YOLO 模式下同时启动 `object_counter`；输入消息的
    `header.frame_id` 必须为 `map`。
-3. 验证计数器的多帧确认：目标需在 0.12 m 内累计至少 5 帧，且每帧置信度
-   都大于等于 0.90；单帧和低置信度误检不得进入最终列表。
+3. 验证计数器的多帧确认：目标需在 0.12 m 内累计至少 3 帧，且每帧置信度
+   都大于等于 0.80；单帧和低置信度误检不得进入最终列表。
 4. 发布一份包含已确认物体位置的稳定结果。只有 counts 不能生成评分答案。
 5. 让目标类别接口接受组委会实际发布的类别列表。正式比赛是三个类别，
    `example.world` 接口测试只有 `apple` 和 `coke_can` 两个类别；测试代码不能
@@ -476,7 +476,7 @@ Gazebo 物体真值可用于离线标注和评测；除非规则明确允许，�
 ### 阶段 6：多帧确认、跟踪和去重
 
 当前 `object_counter` 按 tracking ID 或目标的平面近邻进行跨类别空间关联，并
-要求同一轨迹累计至少 5 帧高置信度观测后才进入计数和 `stable_objects`。每帧
+要求同一轨迹累计至少 3 帧高置信度观测后才进入计数和 `stable_objects`。每帧
 候选先按置信度降序处理，同一空间邻域的多个框只算最高候选的一次观测；跨帧
 最终类别、位置和 Marker 始终保留历史最高置信度结果。
 
@@ -498,7 +498,7 @@ hit_count/miss_count
 first_seen/last_seen
 ```
 
-当前第一版使用“跨类别 + `map` 平面 0.12 m 最近邻”，累计 5 帧后确认为真实
+当前第一版使用“跨类别 + `map` 平面 0.12 m 最近邻”，累计 3 帧后确认为真实
 目标，并用最高置信度观测解决双视角类别抖动。后续若需引入滑动时间窗、丢失
 状态或更严格的连续帧语义，可再增加独立 tracker、2D IoU、尺寸、外观特征、
 Hungarian 匹配或卡尔曼滤波。
@@ -801,12 +801,16 @@ vector_rosbot_perception/tools/evaluate_gazebo_perception.py \
    证据当作有效目标。
 
    ```yaml
-   confidence_threshold: 0.90
+   confidence_threshold: 0.80
    minimum_depth: 0.35
    maximum_depth: 1.80
    roi_scale: 0.50
    surface_filter_enabled: true
    minimum_surface_clearance: 0.02
+   filter_relaxation_start_depth: 1.10
+   filter_relaxation_full_depth: 1.50
+   far_minimum_surface_clearance: 0.005
+   far_table_plane_minimum_inlier_ratio: 0.30
    support_ring_scale: 1.35
    minimum_support_pixels: 50
    support_minimum_depth: 0.20
@@ -831,12 +835,22 @@ vector_rosbot_perception/tools/evaluate_gazebo_perception.py \
    object_height_filter_enabled: true
    minimum_object_height: 0.70
    maximum_object_height: 1.50
+   occlusion_step_filter_enabled: true
+   minimum_occlusion_step: 0.35
    ```
 
    `surface clearance` 低于门限时只记录风险，不再立即删除候选。启用
    `table_plane_filter_enabled` 后，候选会继续执行 TF、RANSAC 桌面拟合和凸包
    检查；平面高度及凸包有效时允许发布，只有桌面检查也失败时才最终拒绝。关闭
    桌面平面过滤时，旧的 surface 硬拒绝仍作为安全兜底生效。
+
+   对距离相机较远的瓶装物体，固定门限容易因目标像素减少、深度噪声增大而产生
+   FN。当前在深度不超过 1.10 m 时仍使用 clearance `0.02 m`、plane ratio
+   `0.45` 的严格门限；在 1.10–1.50 m 之间线性放宽，1.50 m 及更远分别降至
+   `0.005 m` 和 `0.30`。这只放宽两项易受距离影响的统计量；至少 50 个平面内点、
+   重力方向/倾角、物体高于平面、凸包包含、深度双峰加强边距、遮挡深度台阶、
+   绝对地图高度、检测框尺寸、0.80 置信度和 3 帧确认仍然生效。debug image 会在
+   远距离通过项后标出 `far-pass(c=...,p=...)`，拒绝项则显示当帧实际采用的门限。
 
    支撑面和桌面拟合使用独立的 `support_minimum_depth`/`support_maximum_depth`
    窗口，不能复用检测窗口。深度双峰检查只分析检测框外的支撑环，因此真实物体
@@ -845,6 +859,26 @@ vector_rosbot_perception/tools/evaluate_gazebo_perception.py \
    这样桌沿附近但确实受到桌面支撑的物体仍可保留，桌沿后方矩形则因落在凸包外
    被拒绝。调试图使用橙框显示 `depth-edge rejected` 或 `table rejected` 及具体
    深度间距、平面内点率、高度或凸包失败原因。
+
+   **遮挡深度台阶（`occlusion_step_filter_enabled`）**：以上所有判据都是局部
+   的——它们只能证明候选站在「某个高度和深度都合理」的水平面上，不能证明它站在
+   **机器人面前那张桌子**上。当机器人以某些偏角扫描时，身后第二张桌子上的盒子会
+   从面前桌子的远边上方露出来：它自己的邻域是一块干净、水平、高度 0.02–0.06 m、
+   位于深度窗口内的桌面，于是距离窗口、双峰、凸包间距、RANSAC 平面、凸包投影和
+   绝对高度过滤会**全部通过**，框中心落在两张桌子之间的空隙，看起来就像面前桌上
+   的物体。真实桌面物体一定有「接触点正下方就是本张桌面（或它自己的底面）」这一
+   性质；而远处桌上的盒子，其接触点下方若干行显示的是**更近**的本张桌面，是一个
+   明显的深度台阶。该判据取检测框下方同宽区域深度的第 10 百分位与物体深度比较，
+   台阶超过 `minimum_occlusion_step` 即拒绝，debug image 标注
+   `occluded rejected; nearer surface ...`。真实物体即使紧贴远边，其下方也只有本
+   张桌面（台阶 ≈ 0），因此不会误删；取第 10 百分位是为了避免桌沿后的少量背景
+   像素把统计值抬高。
+
+   另外两个同族、默认不接入节点的纯函数已实现并带单元测试，可在实机上验证后再
+   启用：`nearest_support_plane_rejection_reason`（邻域内存在多个水平面时，强制
+   对**离相机最近**的那个平面做验证，而不是让 RANSAC 选内点最多的平面）与
+   `penetration_rejection_reason`（接触点射线与支撑面的交点深度应约等于传感器
+   报告的深度，否则说明物体在支撑面之后）。
 
    高度窗口按 `example.world` 的桌面标定：桌面在 0.78 m，比赛物体只会出现在
    桌面上方，因此 `map` 高度低于 0.70 m 的候选（桌腿、桌腿之间的空隙、透过

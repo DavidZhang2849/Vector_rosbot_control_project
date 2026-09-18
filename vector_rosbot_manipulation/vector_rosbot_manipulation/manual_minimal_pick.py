@@ -14,7 +14,7 @@ from typing import Sequence
 
 from action_msgs.msg import GoalStatus
 from control_msgs.action import GripperCommand
-from geometry_msgs.msg import Pose
+from geometry_msgs.msg import Pose, PoseStamped
 from moveit_msgs.action import ExecuteTrajectory, MoveGroup
 from moveit_msgs.msg import (
     AllowedCollisionEntry,
@@ -28,6 +28,7 @@ from moveit_msgs.msg import (
 )
 from moveit_msgs.srv import ApplyPlanningScene, GetPlanningScene, GetStateValidity
 from nav_msgs.msg import Odometry
+from nav2_msgs.action import NavigateToPose
 import rclpy
 from rclpy.action import ActionClient
 from rclpy.duration import Duration
@@ -87,6 +88,19 @@ class DetectedTarget:
     surface_position: tuple[float, float, float]
     object_center: tuple[float, float, float]
     grasp_position: tuple[float, float, float]
+
+
+@dataclass(frozen=True)
+class BaseApproachPose:
+    """A collision-clear base pose on the robot's current side of the table."""
+
+    x: float
+    y: float
+    yaw: float
+    table_side: str
+    table_clearance: float
+    object_distance: float
+    translation: float
 
 
 @dataclass(frozen=True)
@@ -252,6 +266,122 @@ def gazebo_collision_matches_model(collision_name: str, model_name: str) -> bool
     return False
 
 
+def _wrapped_angle(angle: float) -> float:
+    return math.atan2(math.sin(angle), math.cos(angle))
+
+
+def _yaw_from_quaternion(quaternion: Sequence[float]) -> float:
+    x, y, z, w = quaternion
+    return math.atan2(
+        2.0 * (w * z + x * y),
+        1.0 - 2.0 * (y * y + z * z),
+    )
+
+
+def table_approach_pose(
+    table_center: Sequence[float],
+    table_yaw: float,
+    table_dimensions: Sequence[float],
+    object_position: Sequence[float],
+    current_base: Sequence[float],
+    table_clearance: float,
+) -> BaseApproachPose:
+    """Place the base opposite the object without changing table sides.
+
+    The final dining waypoint establishes which face of the table the object
+    is assumed to face.  Keeping that face avoids invalidating the catalogue's
+    front-surface depth correction.  The base slides along the same edge until
+    its forward axis passes through the selected object, while its centre
+    remains ``table_clearance`` outside the tabletop footprint.
+    """
+
+    if len(table_center) < 2 or len(table_dimensions) < 2:
+        raise ValueError("table centre and dimensions must be two-dimensional")
+    if len(object_position) < 2 or len(current_base) < 3:
+        raise ValueError("object and current-base positions are incomplete")
+    size_x, size_y = (float(value) for value in table_dimensions[:2])
+    if size_x <= 0.0 or size_y <= 0.0 or table_clearance <= 0.0:
+        raise ValueError("table dimensions and clearance must be positive")
+    values = (
+        *table_center[:2],
+        table_yaw,
+        *object_position[:2],
+        *current_base[:3],
+        table_clearance,
+    )
+    if not all(math.isfinite(float(value)) for value in values):
+        raise ValueError("table approach inputs must be finite")
+
+    center_x, center_y = (float(value) for value in table_center[:2])
+    cosine = math.cos(table_yaw)
+    sine = math.sin(table_yaw)
+
+    def to_local(point):
+        dx = float(point[0]) - center_x
+        dy = float(point[1]) - center_y
+        return (cosine * dx + sine * dy, -sine * dx + cosine * dy)
+
+    def to_world(point):
+        return (
+            center_x + cosine * point[0] - sine * point[1],
+            center_y + sine * point[0] + cosine * point[1],
+        )
+
+    object_local = to_local(object_position)
+    base_local = to_local(current_base)
+    half_x, half_y = size_x / 2.0, size_y / 2.0
+
+    # Pick the finite table edge nearest the final dining waypoint.  Distance
+    # is measured to each edge segment, rather than to its infinite line, so a
+    # waypoint near a corner still selects the physically nearest face.
+    edge_points = {
+        "x+": (half_x, max(-half_y, min(half_y, base_local[1]))),
+        "x-": (-half_x, max(-half_y, min(half_y, base_local[1]))),
+        "y+": (max(-half_x, min(half_x, base_local[0])), half_y),
+        "y-": (max(-half_x, min(half_x, base_local[0])), -half_y),
+    }
+    side = min(
+        edge_points,
+        key=lambda name: math.dist(base_local, edge_points[name]),
+    )
+    if side == "x+":
+        goal_local = (
+            half_x + table_clearance,
+            max(-half_y, min(half_y, object_local[1])),
+        )
+    elif side == "x-":
+        goal_local = (
+            -half_x - table_clearance,
+            max(-half_y, min(half_y, object_local[1])),
+        )
+    elif side == "y+":
+        goal_local = (
+            max(-half_x, min(half_x, object_local[0])),
+            half_y + table_clearance,
+        )
+    else:
+        goal_local = (
+            max(-half_x, min(half_x, object_local[0])),
+            -half_y - table_clearance,
+        )
+
+    goal_x, goal_y = to_world(goal_local)
+    object_x, object_y = (float(value) for value in object_position[:2])
+    yaw = math.atan2(object_y - goal_y, object_x - goal_x)
+    return BaseApproachPose(
+        x=goal_x,
+        y=goal_y,
+        yaw=yaw,
+        table_side=side,
+        table_clearance=table_clearance,
+        object_distance=math.hypot(object_x - goal_x, object_y - goal_y),
+        translation=math.hypot(
+            goal_x - float(current_base[0]),
+            goal_y - float(current_base[1]),
+        ),
+    )
+
+
 def _multiply_quaternions(
     left: Sequence[float], right: Sequence[float]
 ) -> tuple[float, float, float, float]:
@@ -364,6 +494,11 @@ class ManualMinimalPick(Node):
             GripperCommand,
             str(self.get_parameter("gripper_action").value),
         )
+        self.navigate_client = ActionClient(
+            self,
+            NavigateToPose,
+            str(self.get_parameter("navigate_action").value),
+        )
         self.scene_client = self.create_client(
             ApplyPlanningScene,
             str(self.get_parameter("apply_scene_service").value),
@@ -470,6 +605,18 @@ class ManualMinimalPick(Node):
             "state_validity_service": "/check_state_validity",
             "joint_state_topic": "/joint_states",
             "odom_topic": "/odometry/wheels",
+            # After the final dining waypoint, align the still-folded base with
+            # the selected object before expanding the arm.  The 0.50 m centre
+            # clearance exceeds Nav2's 0.40 m robot radius + 0.05 m footprint
+            # padding and leaves additional room for the camera mast/body.
+            "base_reposition_enabled": True,
+            "navigate_action": "/navigate_to_pose",
+            "base_reposition_frame": "map",
+            "base_reposition_table_clearance": 0.50,
+            "base_reposition_max_translation": 0.80,
+            "base_reposition_translation_tolerance": 0.05,
+            "base_reposition_yaw_tolerance": math.radians(5.0),
+            "base_reposition_timeout": 60.0,
             "require_base_stopped": True,
             "base_stop_linear_tolerance": 0.01,
             "base_stop_angular_tolerance": 0.02,
@@ -781,8 +928,10 @@ class ManualMinimalPick(Node):
             time.sleep(0.02)
         raise PlanningFailure("base is moving or fresh odometry is unavailable")
 
-    def _lookup_transform(self, source_frame: str, stamp=None, timeout=None):
-        if source_frame == self.planning_frame:
+    def _lookup_transform_between(
+        self, target_frame: str, source_frame: str, stamp=None, timeout=None
+    ):
+        if source_frame == target_frame:
             return None
         wait_timeout = (
             float(self.get_parameter("state_timeout").value)
@@ -797,7 +946,7 @@ class ManualMinimalPick(Node):
         while time.monotonic() < deadline:
             try:
                 return self.tf_buffer.lookup_transform(
-                    self.planning_frame,
+                    target_frame,
                     source_frame,
                     query_time,
                     timeout=Duration(seconds=0.1),
@@ -806,22 +955,300 @@ class ManualMinimalPick(Node):
                 last_error = error
                 time.sleep(0.02)
         raise PlanningFailure(
-            f"cannot transform {source_frame} to {self.planning_frame}: {last_error}"
+            f"cannot transform {source_frame} to {target_frame}: {last_error}"
         )
 
-    def _table_collision(self) -> CollisionObject:
+    def _lookup_transform(self, source_frame: str, stamp=None, timeout=None):
+        return self._lookup_transform_between(
+            self.planning_frame, source_frame, stamp, timeout
+        )
+
+    def _table_collision_in_frame(self, target_frame: str) -> CollisionObject:
         scene = MinimalPlanningScene.from_installed_config()
         objects = scene.collision_objects_for_region("dining_table_approach")
         if len(objects) != 1:
             raise PlanningFailure("minimal scene does not define exactly one dining table")
         table = copy.deepcopy(objects[0])
-        transform = self._lookup_transform(table.header.frame_id)
+        transform = self._lookup_transform_between(
+            target_frame, table.header.frame_id
+        )
         if transform is not None:
             table.primitive_poses = [
                 _transform_pose(pose, transform) for pose in table.primitive_poses
             ]
-        table.header.frame_id = self.planning_frame
+        table.header.frame_id = target_frame
         return table
+
+    def _table_collision(self) -> CollisionObject:
+        return self._table_collision_in_frame(self.planning_frame)
+
+    def _position_in_frame(
+        self,
+        position: Sequence[float],
+        target_frame: str,
+        source_frame: str,
+    ) -> tuple[float, float, float]:
+        pose = Pose()
+        pose.position.x, pose.position.y, pose.position.z = (
+            float(value) for value in position
+        )
+        pose.orientation.w = 1.0
+        transform = self._lookup_transform_between(target_frame, source_frame)
+        if transform is not None:
+            pose = _transform_pose(pose, transform)
+        return (
+            float(pose.position.x),
+            float(pose.position.y),
+            float(pose.position.z),
+        )
+
+    def _base_pose_in_frame(self, target_frame: str):
+        if target_frame == self.planning_frame:
+            raise PlanningFailure(
+                "base_reposition_frame must be a fixed world frame, not "
+                f"the planning frame {self.planning_frame!r}"
+            )
+        transform = self._lookup_transform_between(
+            target_frame, self.planning_frame
+        )
+        quaternion = (
+            transform.rotation.x,
+            transform.rotation.y,
+            transform.rotation.z,
+            transform.rotation.w,
+        )
+        return (
+            float(transform.translation.x),
+            float(transform.translation.y),
+            float(transform.translation.z),
+            _yaw_from_quaternion(quaternion),
+        )
+
+    def _validate_base_approach_reach(
+        self,
+        approach: BaseApproachPose,
+        detected_target: DetectedTarget,
+        resolved,
+        geometry,
+        expanded: JointSolution,
+    ) -> None:
+        """Reject a base goal that is safe for Nav2 but useless to the arm."""
+
+        candidate_target = (
+            approach.object_distance,
+            0.0,
+            float(detected_target.grasp_position[2]),
+        )
+        saved_pitch = self._tool_pitch_used
+        saved_target = self._grasp_target_used
+        try:
+            if grasp_mode(resolved) == "top":
+                self._top_motion_options(
+                    candidate_target, resolved, geometry, expanded.values
+                )
+            else:
+                self._build_side_motion(
+                    candidate_target, resolved, expanded.values
+                )
+        except PlanningFailure as error:
+            raise PlanningFailure(
+                "the closest safe base pose on the current table side cannot "
+                f"reach {resolved.canonical_name}: base-to-object distance "
+                f"{approach.object_distance:.3f} m with table clearance "
+                f"{approach.table_clearance:.3f} m ({error})"
+            ) from error
+        finally:
+            self._tool_pitch_used = saved_pitch
+            self._grasp_target_used = saved_target
+
+    def _ensure_folded_for_base_reposition(
+        self, current: JointSolution, folded: JointSolution
+    ) -> None:
+        if self._joint_pose_reached(current, folded):
+            self._fold_completed = True
+            return
+        self.get_logger().info(
+            "底盘二次定位前机械臂不在 folded 状态；先在桌面碰撞约束下折叠。"
+        )
+        self._add_table()
+        plan = self._plan("fold_before_base_reposition", folded, current)
+        self._arm_motion_started = True
+        self._execute_plans([plan])
+        self._fold_completed = True
+        self._remove_table()
+
+    def _navigate_to_base_approach(
+        self, approach: BaseApproachPose, frame_id: str
+    ) -> None:
+        server_timeout = float(self.get_parameter("server_timeout").value)
+        if not self.navigate_client.wait_for_server(timeout_sec=server_timeout):
+            raise PlanningFailure("Nav2 /navigate_to_pose is unavailable")
+        goal = NavigateToPose.Goal()
+        goal.pose = PoseStamped()
+        goal.pose.header.frame_id = frame_id
+        goal.pose.header.stamp = self.get_clock().now().to_msg()
+        goal.pose.pose.position.x = approach.x
+        goal.pose.pose.position.y = approach.y
+        goal.pose.pose.orientation.z = math.sin(approach.yaw / 2.0)
+        goal.pose.pose.orientation.w = math.cos(approach.yaw / 2.0)
+        timeout = float(self.get_parameter("base_reposition_timeout").value)
+        if timeout <= 0.0:
+            raise PlanningFailure("base_reposition_timeout must be positive")
+        try:
+            handle = self._wait_future(
+                self.navigate_client.send_goal_async(goal),
+                timeout,
+                "send base reposition goal",
+            )
+            if not handle.accepted:
+                raise PlanningFailure("Nav2 rejected the base reposition goal")
+            result_future = handle.get_result_async()
+            try:
+                wrapped = self._wait_future(
+                    result_future, timeout, "execute base reposition"
+                )
+            except PlanningFailure:
+                try:
+                    self._wait_future(
+                        handle.cancel_goal_async(),
+                        min(2.0, timeout),
+                        "cancel timed-out base reposition",
+                    )
+                except PlanningFailure as cancel_error:
+                    self.get_logger().warning(
+                        f"Nav2 goal cancellation was not confirmed: {cancel_error}"
+                    )
+                raise
+        except PlanningFailure as error:
+            raise ExecutionFailure(str(error)) from error
+        if wrapped.status != GoalStatus.STATUS_SUCCEEDED:
+            raise ExecutionFailure(
+                "Nav2 base reposition failed with action status "
+                f"{wrapped.status}"
+            )
+
+    def _maybe_reposition_base(
+        self,
+        detected_target: DetectedTarget,
+        catalog,
+        resolved,
+        geometry,
+        expanded: JointSolution,
+        folded: JointSolution,
+    ) -> DetectedTarget:
+        if not self.execute_enabled or not bool(
+            self.get_parameter("base_reposition_enabled").value
+        ):
+            return detected_target
+
+        frame_id = str(
+            self.get_parameter("base_reposition_frame").value
+        ).lstrip("/")
+        if not frame_id:
+            raise PlanningFailure("base_reposition_frame must not be empty")
+        clearance = float(
+            self.get_parameter("base_reposition_table_clearance").value
+        )
+        maximum_translation = float(
+            self.get_parameter("base_reposition_max_translation").value
+        )
+        translation_tolerance = float(
+            self.get_parameter("base_reposition_translation_tolerance").value
+        )
+        yaw_tolerance = float(
+            self.get_parameter("base_reposition_yaw_tolerance").value
+        )
+        if (
+            clearance <= 0.0
+            or maximum_translation <= 0.0
+            or translation_tolerance < 0.0
+            or yaw_tolerance < 0.0
+        ):
+            raise PlanningFailure("invalid base reposition safety parameters")
+
+        table = self._table_collision_in_frame(frame_id)
+        if len(table.primitives) != 1 or len(table.primitive_poses) != 1:
+            raise PlanningFailure("dining table must have one primitive pose")
+        shape = table.primitives[0]
+        pose = table.primitive_poses[0]
+        if shape.type != SolidPrimitive.BOX or len(shape.dimensions) < 2:
+            raise PlanningFailure("dining table reposition geometry is not a box")
+        table_yaw = _yaw_from_quaternion(_pose_tuple(pose)[1])
+        object_position = self._position_in_frame(
+            detected_target.object_center, frame_id, self.planning_frame
+        )
+        base_x, base_y, unused_base_z, base_yaw = self._base_pose_in_frame(
+            frame_id
+        )
+        try:
+            approach = table_approach_pose(
+                (pose.position.x, pose.position.y),
+                table_yaw,
+                shape.dimensions,
+                object_position,
+                (base_x, base_y, base_yaw),
+                clearance,
+            )
+        except ValueError as error:
+            raise PlanningFailure(str(error)) from error
+        if approach.translation > maximum_translation:
+            raise PlanningFailure(
+                "safe object-aligned base pose requires "
+                f"{approach.translation:.3f} m travel, above the configured "
+                f"{maximum_translation:.3f} m local-reposition limit"
+            )
+        self._validate_base_approach_reach(
+            approach, detected_target, resolved, geometry, expanded
+        )
+
+        yaw_change = abs(_wrapped_angle(approach.yaw - base_yaw))
+        self.get_logger().info(
+            "目标物体对应的安全底盘位姿：frame=%s, x=%.3f, y=%.3f, "
+            "yaw=%.1f°, 当前桌边=%s, 桌沿净距=%.3f m, 物体距离=%.3f m。"
+            % (
+                frame_id,
+                approach.x,
+                approach.y,
+                math.degrees(approach.yaw),
+                approach.table_side,
+                approach.table_clearance,
+                approach.object_distance,
+            )
+        )
+        if (
+            approach.translation <= translation_tolerance
+            and yaw_change <= yaw_tolerance
+        ):
+            self.get_logger().info(
+                "底盘已位于目标物体的安全抓取位姿容差内，无需二次导航。"
+            )
+            return detected_target
+
+        current = JointSolution(*self._wait_for_current_joints())
+        self._ensure_folded_for_base_reposition(current, folded)
+        # The table belongs to MoveIt's stationary-arm scene only.  Nav2 owns
+        # obstacle avoidance while the base moves, so never retain a table
+        # transformed with the old map->base_link relation during navigation.
+        self._remove_table()
+        self.get_logger().info(
+            "机械臂保持 folded，开始目标物体驱动的底盘二次定位："
+            f"平移 {approach.translation:.3f} m，转向 "
+            f"{math.degrees(yaw_change):.1f}°。"
+        )
+        self._navigate_to_base_approach(approach, frame_id)
+        self._wait_for_stopped_base()
+
+        # Discard samples collected while the camera was moving.  Rebuild the
+        # table in the new base frame, then require a fresh stable YOLO target.
+        with self._detection_condition:
+            self._detection_messages.clear()
+        self._table = self._table_collision()
+        refreshed = self._wait_for_named_target(catalog, resolved, geometry)
+        self.get_logger().info(
+            "底盘二次定位完成；已在新位姿重新获取稳定 YOLO 坐标，"
+            "接下来重新进行 expanded 与完整抓取预规划。"
+        )
+        return refreshed
 
     def _table_geometry(self):
         table = self._table
@@ -2352,14 +2779,22 @@ class ManualMinimalPick(Node):
             self._wait_for_gripper_joint()
         self._table = self._table_collision()
         self._verify_arm_model(JointSolution(*self._wait_for_current_joints()))
+        expanded = self._configured_joint_pose("expanded_joint_positions")
+        folded = self._configured_joint_pose("folded_joint_positions")
         detected_target = self._wait_for_named_target(
             catalog, resolved, geometry
+        )
+        detected_target = self._maybe_reposition_base(
+            detected_target,
+            catalog,
+            resolved,
+            geometry,
+            expanded,
+            folded,
         )
         # Keep the arm folded while perception collects stable samples, then
         # refresh the actual start state immediately before planning.
         current = JointSolution(*self._wait_for_current_joints())
-        expanded = self._configured_joint_pose("expanded_joint_positions")
-        folded = self._configured_joint_pose("folded_joint_positions")
         grasp = detected_target.grasp_position
         mode = grasp_mode(resolved)
         self._gazebo_target_model_name = resolved.canonical_name
@@ -2421,6 +2856,7 @@ class ManualMinimalPick(Node):
             float(self.get_parameter("gripper_open_position").value), False
         )
         self._arm_motion_started = True
+        self._fold_completed = False
         self._execute_plans(expand_plans)
         self._execute_plans(approach_plans)
         try:

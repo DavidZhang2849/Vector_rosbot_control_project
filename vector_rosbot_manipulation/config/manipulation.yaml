@@ -69,6 +69,18 @@ manual_minimal_pick:
     state_validity_service: /check_state_validity
     joint_state_topic: /joint_states
     odom_topic: /odometry/wheels
+    # 发布 execute=true 的抓取请求后，先按 YOLO 目标在当前桌边横向对齐底盘。
+    # 0.50 m 是底盘中心到桌面 footprint 边缘的净距，大于 Nav2 当前
+    # robot_radius(0.40) + footprint_padding(0.05)，不会贴桌展开机械臂。
+    # 只允许最后餐厅航点附近 0.80 m 内的修正，且不切换到物体的另一朝向面。
+    base_reposition_enabled: true
+    navigate_action: /navigate_to_pose
+    base_reposition_frame: map
+    base_reposition_table_clearance: 0.50
+    base_reposition_max_translation: 0.80
+    base_reposition_translation_tolerance: 0.05
+    base_reposition_yaw_tolerance: 0.08726646259971647
+    base_reposition_timeout: 60.0
     require_base_stopped: true
     base_stop_linear_tolerance: 0.01
     base_stop_angular_tolerance: 0.02

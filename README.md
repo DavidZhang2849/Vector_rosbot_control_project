@@ -42,19 +42,22 @@ ros2 run vector_rosbot_navigation sequential_waypoint_navigator
 ```
 
 可用 `--ros-args -p wait_seconds:=8.0` 修改每个航点的观察时间。保持该终端运行，
-最后状态会保留为 `complete`，供后启动的评分命令读取。
+每个航点的观察结束状态都会发布给评分节点。
 
-### 3. 指定三类物品，自动写答案并评分
+### 3. 指定任意数量的物品，自动写答案并评分
 
-在第三个终端输入三个英文类别名，使用英文逗号分隔，不能有重复项：
+航点导航启动后，尽快在第三个终端输入一个或多个英文类别名。类别使用英文逗号
+分隔，不能为空，并且规范化后的名称不能重复：
 
 ```bash
 ros2 run vector_rosbot_scoring score_objects apple,bowl,coke_can
 ```
 
-该命令会把三类目标下发给计数器，保留巡检过程中已经观察到的目标，等待最终航点，
-再写入 `scoring_output/submissions/1_answer.json` 并调用官方评分器。即使导航已经
-显示 `complete`，只要第二个终端仍在运行，也可以随后启动该命令。
+该命令会把目标类别下发给计数器，并保留巡检过程中已经观察到的目标。默认在第七
+个巡检航点 `living_room_scantable_4.2` 的 2 秒观察结束时冻结稳定目标坐标，立即
+写入 `scoring_output/submissions/1_answer.json` 并调用官方评分器。冻结后产生的
+视觉结果不会再进入本次 JSON。评分命令必须在该冻结时刻之前启动；若到整段导航
+结束仍未收到冻结事件，命令会报错退出，不会拿更晚的视觉结果补写答案。
 
 评分入口的可选参数：
 
@@ -62,12 +65,12 @@ ros2 run vector_rosbot_scoring score_objects apple,bowl,coke_can
 - `--output-directory /absolute/dir`：修改答案目录。
 - `--ground-truth /absolute/truth.json`：选择本轮真值。
 - `--scorer /absolute/score_submission.py`：选择官方评分程序。
-- `--release-delay 12`：到达最终航点后继续收集观测的秒数。
+- `--freeze-waypoint NAME`：修改冻结航点，默认 `living_room_scantable_4.2`。
 - `--no-score`：只写答案，不运行本地评分。
 
 官方目录自带的 `example_ground_truth.json` 仅包含 `apple`、`coke_can` 两类，适合
-旧示例而不适合三类比赛答案。正式评分时用 `--ground-truth` 指向裁判提供、且类别
-与本次三个名称完全一致的真值文件；仅验证写答案链路时可使用 `--no-score`。
+旧示例而不适合其他类别组合。正式评分时用 `--ground-truth` 指向裁判提供、且类别
+与本次输入名称完全一致的真值文件；仅验证写答案链路时可使用 `--no-score`。
 
 ### 4. 到达最终航点后抓取指定物品
 

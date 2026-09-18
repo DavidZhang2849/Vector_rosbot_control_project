@@ -171,6 +171,11 @@ ros2 topic pub --once /vector/navigation/request_region std_msgs/msg/String \
 2.0 秒，随后发送下一个目标，不执行其他到点操作。导航失败时停止序列，不会跳过
 失败点。
 
+每个航点的等待结束时会在 `/vector/navigation/sequence_status` 发布
+`observation_complete:<航点名>`。自动评分默认使用
+`observation_complete:living_room_scantable_4.2` 冻结物品坐标；这是当前八点路线
+中的第七个巡检航点。
+
 为防止普通导航启动时机器人意外运动，此功能默认关闭。确认仿真和定位已经就绪后
 显式启动：
 

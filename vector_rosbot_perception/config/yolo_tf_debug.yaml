@@ -8,10 +8,8 @@ rgbd_yolo_node:
     # The small tabletop objects are materially more stable at 1280 in the
     # example world. Keep the rate at 1 Hz to bound CPU load during Nav2 startup.
     image_size: 1280
-    # Precision first: real tabletop objects normally score 0.95+ from both
-    # views. The 0.75 detector gate keeps weaker views visible for diagnostics;
-    # the counter's 0.90 gate remains the precision threshold for final results.
-    confidence_threshold: 0.75
+    # Match the counter gate: only confidence >= 0.80 enters the 3-D pipeline.
+    confidence_threshold: 0.80
     target_classes:
       - apple
       - banana
@@ -58,6 +56,14 @@ rgbd_yolo_node:
     # 0.001-0.007 m and silently drops them, which is why this is separate.
     surface_filter_enabled: true
     minimum_surface_clearance: 0.02
+    # Far objects occupy fewer/noisier depth pixels. Keep the strict thresholds
+    # through 1.10 m, then relax them linearly to the far values at 1.50 m.
+    # RANSAC inlier count, tilt, height, hull, bimodality, occlusion and map-z
+    # guards remain mandatory, so this does not turn the table check into fail-open.
+    filter_relaxation_start_depth: 1.10
+    filter_relaxation_full_depth: 1.50
+    far_minimum_surface_clearance: 0.005
+    far_table_plane_minimum_inlier_ratio: 0.30
     support_ring_scale: 1.35
     minimum_support_pixels: 50
     support_minimum_depth: 0.20
@@ -91,6 +97,21 @@ rgbd_yolo_node:
     maximum_height_above_table: 0.65
     table_hull_minimum_area: 0.002
     table_hull_margin: 0.005
+    # Every guard above is local: they prove that the candidate stands on *a*
+    # horizontal surface of about the right height, not that it stands on the
+    # table in front of the robot. A box on the table behind the scanned one
+    # pokes out above the scanned table's far edge and satisfies all of them,
+    # because its own neighbourhood is a clean tabletop at a plausible height
+    # and depth. This gate uses the one thing a genuine tabletop object always
+    # has: the scanned table (or the object's own base) directly below its
+    # contact point. For an object on the farther table those rows show the
+    # much nearer scanned table instead, i.e. a large depth step closer.
+    occlusion_step_filter_enabled: true
+    # Measured step for the far-table case is 0.4-0.6 m at the grazing angles
+    # where it happens; a real object at the scanned table's far edge sees at
+    # most the table itself below its base (step ~0). Keep this well above the
+    # tabletop-to-floor difference seen through a leg gap.
+    minimum_occlusion_step: 0.35
     # Reject table-edge/background boxes spanning an implausibly large region.
     # Measured table/leg-gap boxes reach 8-10% of the frame, while real objects
     # stay at or below ~5% even in a close-up (0.6 m pitcher/bowl). Width and

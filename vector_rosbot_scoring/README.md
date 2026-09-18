@@ -50,26 +50,29 @@ colcon build --symlink-install --packages-select vector_rosbot_scoring \
 source install/setup.bash
 ```
 
-启动仿真与航点导航后，在另一个终端指定恰好三种物品：
+启动仿真与航点导航后，在另一个终端指定一个或多个物品。名称用英文逗号分隔，
+不能为空或重复：
 
 ```bash
 ros2 run vector_rosbot_scoring score_objects apple,bowl,coke_can
 ```
 
 命令会调用 `/vector/perception/set_targets`、订阅保留最后一帧的
-`/vector/perception/stable_objects` 与 `/vector/navigation/sequence_status`，在最终
-航点后写出 corners + objects，再调用官方评分器。导航已经完成后才启动也可以，
-但必须保持航点导航进程仍在运行。
+`/vector/perception/stable_objects` 与 `/vector/navigation/sequence_status`。导航器
+在 `living_room_scantable_4.2` 的 2 秒观察结束时发布
+`observation_complete:living_room_scantable_4.2`；评分节点收到后立即复制并冻结
+稳定目标坐标，写出 corners + objects，再调用官方评分器。冻结后的视觉消息会被
+忽略，因此评分命令必须在该航点观察结束前启动。
 
 常用选项：
 
 - `--group-number 2`：组号，默认 `1`。
 - `--output-directory /absolute/dir`：答案目录。
 - `--scorer PATH --ground-truth PATH`：官方评分器与真值文件。
-- `--release-delay 12`：最终航点后的额外观察时间。
+- `--freeze-waypoint NAME`：修改冻结航点，默认 `living_room_scantable_4.2`。
 - `--no-score`：只写答案，不调用评分器。
 
 答案默认写到 `scoring_output/submissions/<组号>_answer.json`，日志在
 评分器自己的 `scores.csv` 和 `score_details.json` 中。已有同组答案不会被覆盖。
-官方目录附带的 `example_ground_truth.json` 只有 `apple`、`coke_can` 两类；正式
-三类评分须通过 `--ground-truth` 选择类别完全匹配的裁判真值。
+官方目录附带的 `example_ground_truth.json` 只有 `apple`、`coke_can` 两类；其他
+类别组合须通过 `--ground-truth` 选择类别完全匹配的裁判真值。

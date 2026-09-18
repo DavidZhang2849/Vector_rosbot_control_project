@@ -35,9 +35,9 @@ class ObjectCounter(Node):
         # A single empty string keeps this parameter typed as string[].
         self.declare_parameter("target_classes", [""])
         # Matches config/perception.yaml and the detector threshold.
-        self.declare_parameter("minimum_confidence", 0.90)
+        self.declare_parameter("minimum_confidence", 0.80)
         self.declare_parameter("deduplication_distance", 0.12)
-        self.declare_parameter("minimum_observations", 5)
+        self.declare_parameter("minimum_observations", 3)
 
         self.map_frame = str(self.get_parameter("map_frame").value).lstrip("/")
         self.minimum_confidence = float(

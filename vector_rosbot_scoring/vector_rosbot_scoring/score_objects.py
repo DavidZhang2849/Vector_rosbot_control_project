@@ -1,4 +1,4 @@
-"""Collect three requested classes, write the answer, then run the scorer."""
+"""Freeze requested classes at a route checkpoint, write, then score."""
 
 from __future__ import annotations
 
@@ -7,7 +7,6 @@ import json
 from pathlib import Path
 import subprocess
 import sys
-import time
 from typing import Sequence
 
 from ament_index_python.packages import get_package_share_directory
@@ -24,18 +23,20 @@ from .corner_publisher import load_corner_file
 
 
 def normalize_classes(value: str) -> list[str]:
-    classes = list(
-        dict.fromkeys(
-            "_".join(item.strip().lower().split())
-            for item in value.split(",")
-            if item.strip()
-        )
-    )
-    if len(classes) != 3:
+    classes = ["_".join(item.strip().lower().split()) for item in value.split(",")]
+    if not classes or any(not name for name in classes):
+        raise ValueError("at least one non-empty object name is required")
+    duplicates = sorted({name for name in classes if classes.count(name) > 1})
+    if duplicates:
         raise ValueError(
-            "exactly three distinct object names are required, separated by ','"
+            "object names must not be repeated: " + ", ".join(duplicates)
         )
     return classes
+
+
+def parse_sequence_status(value: str) -> tuple[str, str]:
+    outcome, separator, detail = value.partition(":")
+    return outcome.strip().lower(), detail.strip() if separator else ""
 
 
 def split_application_and_ros_args(argv: Sequence[str]) -> tuple[list[str], list[str]]:
@@ -55,7 +56,7 @@ class ScoreObjects(Node):
         scorer_path: Path,
         ground_truth_path: Path,
         corners_path: Path,
-        release_delay: float,
+        freeze_waypoint: str,
         run_scorer: bool,
     ) -> None:
         super().__init__(
@@ -67,13 +68,12 @@ class ScoreObjects(Node):
         self.output_directory = output_directory
         self.scorer_path = scorer_path
         self.ground_truth_path = ground_truth_path
-        self.release_delay = max(0.0, release_delay)
+        self.freeze_waypoint = freeze_waypoint
         self.run_scorer = run_scorer
         self.frame_id, self.corners = load_corner_file(corners_path)
 
         self.objects: list[tuple[str, float, float]] = []
-        self.received_objects = False
-        self.release_at: float | None = None
+        self.frozen_objects: list[tuple[str, float, float]] | None = None
         self.targets_pending = False
         self.targets_set = False
         self.finished = False
@@ -104,7 +104,7 @@ class ScoreObjects(Node):
             "评分已启动，目标类别：" + ", ".join(self.classes)
         )
         self.get_logger().info(
-            "等待航点导航完成；答案将写入 "
+            f"等待航点 {self.freeze_waypoint} 的观察时间结束；答案将写入 "
             f"{self.output_directory / f'{self.group_number}_answer.json'}"
         )
 
@@ -133,6 +133,9 @@ class ScoreObjects(Node):
         self.get_logger().info(response.message)
 
     def _on_objects(self, message: DetectedObjectArray) -> None:
+        # The checkpoint snapshot is immutable: later detections are ignored.
+        if self.frozen_objects is not None:
+            return
         if message.header.frame_id.lstrip("/") != self.frame_id:
             self.get_logger().warning(
                 f"忽略 {message.header.frame_id!r} 坐标系的稳定物体；需要 map"
@@ -146,15 +149,28 @@ class ScoreObjects(Node):
             )
             for detected in message.objects
         ]
-        self.received_objects = True
 
     def _on_navigation_status(self, message: String) -> None:
-        outcome = message.data.split(":", 1)[0].strip().lower()
-        if outcome in ("complete", "completed", "done") and self.release_at is None:
-            self.release_at = time.monotonic() + self.release_delay
+        outcome, detail = parse_sequence_status(message.data)
+        if (
+            outcome == "observation_complete"
+            and detail == self.freeze_waypoint
+            and self.frozen_objects is None
+        ):
+            self.frozen_objects = list(self.objects)
             self.get_logger().info(
-                f"已到达最终航点，{self.release_delay:.1f} 秒后冻结答案"
+                f"{self.freeze_waypoint} 的观察时间已结束；"
+                f"冻结 {len(self.frozen_objects)} 个稳定目标并开始写答案"
             )
+            if self.targets_set:
+                self._write_and_score()
+        elif outcome in ("complete", "completed", "done") and self.frozen_objects is None:
+            self.get_logger().error(
+                f"导航已经结束，但未收到 {self.freeze_waypoint} 的观察结束状态；"
+                "评分命令可能启动过晚"
+            )
+            self.finished = True
+            self.exit_code = 4
         elif outcome == "error":
             self.get_logger().error(f"航点导航失败：{message.data}")
 
@@ -162,11 +178,11 @@ class ScoreObjects(Node):
         if self.finished:
             return
         self._set_targets()
-        if self.release_at is None or time.monotonic() < self.release_at:
+        if self.frozen_objects is None:
             return
-        if not self.targets_set or not self.received_objects:
+        if not self.targets_set:
             self.get_logger().info(
-                "等待目标类别服务与稳定物体快照。",
+                "目标坐标已冻结，等待目标类别服务。",
                 throttle_duration_sec=5.0,
             )
             return
@@ -176,7 +192,7 @@ class ScoreObjects(Node):
         try:
             document = build_answer_document(
                 self.classes,
-                self.objects,
+                self.frozen_objects,
                 self.corners,
                 map_aligned_to_gazebo=False,
             )
@@ -224,11 +240,14 @@ def make_parser() -> argparse.ArgumentParser:
     home = Path.home()
     parser = argparse.ArgumentParser(
         description=(
-            "Set exactly three comma-separated target classes, wait for the final "
-            "waypoint, write the answer JSON, and run the official scorer."
+            "Set one or more unique comma-separated target classes, freeze the "
+            "stable-object snapshot when a waypoint dwell ends, write the answer "
+            "JSON, and run the official scorer."
         )
     )
-    parser.add_argument("classes", help="Three names, for example apple,bowl,coke_can")
+    parser.add_argument(
+        "classes", help="One or more unique names, for example apple,bowl,coke_can"
+    )
     parser.add_argument("--group-number", type=int, default=1)
     parser.add_argument(
         "--output-directory",
@@ -252,7 +271,11 @@ def make_parser() -> argparse.ArgumentParser:
         type=Path,
         default=home / "vector_scoring" / "scoring" / "example_ground_truth.json",
     )
-    parser.add_argument("--release-delay", type=float, default=12.0)
+    parser.add_argument(
+        "--freeze-waypoint",
+        default="living_room_scantable_4.2",
+        help="Freeze objects when this waypoint's dwell period ends.",
+    )
     parser.add_argument(
         "--no-score",
         action="store_true",
@@ -264,13 +287,17 @@ def make_parser() -> argparse.ArgumentParser:
 def main(args=None) -> None:
     raw_args = list(sys.argv[1:] if args is None else args)
     application_args, ros_args = split_application_and_ros_args(raw_args)
-    arguments = make_parser().parse_args(application_args)
+    parser = make_parser()
+    arguments = parser.parse_args(application_args)
     try:
         classes = normalize_classes(arguments.classes)
     except ValueError as error:
-        make_parser().error(str(error))
+        parser.error(str(error))
     if arguments.group_number <= 0:
-        make_parser().error("--group-number must be positive")
+        parser.error("--group-number must be positive")
+    freeze_waypoint = arguments.freeze_waypoint.strip()
+    if not freeze_waypoint:
+        parser.error("--freeze-waypoint must not be empty")
 
     corners_path = (
         Path(get_package_share_directory("vector_rosbot_scoring"))
@@ -285,7 +312,7 @@ def main(args=None) -> None:
         scorer_path=arguments.scorer.expanduser().resolve(),
         ground_truth_path=arguments.ground_truth.expanduser().resolve(),
         corners_path=corners_path,
-        release_delay=arguments.release_delay,
+        freeze_waypoint=freeze_waypoint,
         run_scorer=not arguments.no_score,
     )
     try:

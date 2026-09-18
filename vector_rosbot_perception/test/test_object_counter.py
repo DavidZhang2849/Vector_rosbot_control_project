@@ -53,7 +53,7 @@ def test_overlapping_boxes_in_one_image_are_only_one_observation():
         rclpy.shutdown()
 
 
-def test_confidence_threshold_is_inclusive_and_requires_five_frames():
+def test_confidence_threshold_is_inclusive_and_requires_three_frames():
     rclpy.init()
     node = ObjectCounter(
         parameter_overrides=[
@@ -64,13 +64,13 @@ def test_confidence_threshold_is_inclusive_and_requires_five_frames():
         frame = DetectedObjectArray()
         frame.header.frame_id = "map"
         frame.objects = [
-            _detection("at_threshold", 0.0, 0.0, confidence=0.90),
-            _detection("below_threshold", 2.0, 0.0, confidence=0.8999),
+            _detection("at_threshold", 0.0, 0.0, confidence=0.80),
+            _detection("below_threshold", 2.0, 0.0, confidence=0.7999),
         ]
         node._on_detections(frame)
 
-        assert node.minimum_confidence == 0.90
-        assert node.minimum_observations == 5
+        assert node.minimum_confidence == 0.80
+        assert node.minimum_observations == 3
         assert node.deduplication_distance == 0.12
         assert len(node.tracked["apple"]) == 1
         assert node.tracked["apple"][0]["tracking_id"] == "at_threshold"
@@ -96,26 +96,6 @@ def test_confidence_threshold_is_inclusive_and_requires_five_frames():
 
         assert len(node.tracked["apple"]) == 1
         assert node.tracked["apple"][0]["observations"] == 3
-        assert node._confirmed_tracks("apple") == []
-
-        fourth_frame = DetectedObjectArray()
-        fourth_frame.header.frame_id = "map"
-        fourth_frame.objects = [
-            _detection("fourth_observation", 0.02, 0.0, confidence=0.94)
-        ]
-        node._on_detections(fourth_frame)
-
-        assert node.tracked["apple"][0]["observations"] == 4
-        assert node._confirmed_tracks("apple") == []
-
-        fifth_frame = DetectedObjectArray()
-        fifth_frame.header.frame_id = "map"
-        fifth_frame.objects = [
-            _detection("fifth_observation", 0.01, 0.0, confidence=0.95)
-        ]
-        node._on_detections(fifth_frame)
-
-        assert node.tracked["apple"][0]["observations"] == 5
         assert len(node._confirmed_tracks("apple")) == 1
     finally:
         node.destroy_node()

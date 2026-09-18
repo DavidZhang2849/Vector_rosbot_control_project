@@ -336,6 +336,10 @@ class SequentialWaypointNavigator(Node):
 
     def _advance(self) -> None:
         name = self.route[self.current_index]
+        # Mark the exact end of this waypoint's dwell period. The scoring node
+        # freezes its stable-object snapshot on this event, before any later
+        # camera observations can alter the answer JSON.
+        self._publish_status("observation_complete", name)
         self.current_index += 1
         self.arrived_at = None
         if self.current_index >= len(self.route):
