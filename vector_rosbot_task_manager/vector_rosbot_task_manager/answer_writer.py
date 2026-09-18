@@ -12,6 +12,7 @@ from typing import Dict, Iterable, Mapping, Sequence, Tuple
 
 import rclpy
 from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from vector_rosbot_interfaces.msg import (
     CompetitionStatus,
     CornerObservationArray,
@@ -121,11 +122,16 @@ class AnswerWriter(Node):
             self._on_status,
             10,
         )
+        stable_objects_qos = QoSProfile(
+            depth=1,
+            reliability=ReliabilityPolicy.RELIABLE,
+            durability=DurabilityPolicy.TRANSIENT_LOCAL,
+        )
         self.create_subscription(
             DetectedObjectArray,
             str(self.get_parameter("objects_topic").value),
             self._on_stable_objects,
-            10,
+            stable_objects_qos,
         )
         self.create_subscription(
             CornerObservationArray,

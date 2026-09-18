@@ -7,15 +7,11 @@ regions:
     orientation: [0.0, 0.0, 0.0, 1.0]
     verified: true
   living_room_scantable_1.1:
-    position: [-3.288081407546997, -1.3631197214126587, 0.0]
+    position: [-3.255000, -1.315000, 0.000000]
     orientation: [0.0, 0.0, 0.1435669436947845, 0.9896406078360662]
     verified: true
-  living_room_scantable_1.2:
-    position: [-3.310032367706299, -0.5963559150695801, 0.0]
-    orientation: [0.0, 0.0, -0.1824644593772992, 0.9832124496079929]
-    verified: true
   living_room_scantable_2.1:
-    position: [-3.310032367706299, -0.5963559150695801, 0.0]
+    position: [-3.255000, -0.865000, 0.000000]
     orientation: [0.0, 0.0, 0.20531046141230744, 0.9786968960994336]
     verified: true
   living_room_scantable_2.2:

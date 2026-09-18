@@ -26,6 +26,7 @@ from vector_rosbot_manipulation.manual_minimal_pick import (
     grasp_is_verified,
     model_gripper_contact_position,
     model_gripper_pressure_target,
+    table_approach_pose,
     with_allowed_collision_pair,
 )
 
@@ -243,6 +244,44 @@ def side_object():
 FLAT_GEOMETRY = SimpleObjectGeometry(
     "box", (0.073, 0.085, 0.028), 0.028, 0.073, 0.085, 0.014
 )
+
+
+def test_table_approach_slides_along_current_edge_and_keeps_clearance():
+    # The production dining table is rotated 90 degrees.  Its local +X edge is
+    # the north edge used by dining_table_approach.  Moving an object west/east
+    # should only slide the base along that edge, not pull it closer.
+    approach = table_approach_pose(
+        table_center=(3.7, 4.0),
+        table_yaw=math.pi / 2.0,
+        table_dimensions=(0.5, 1.2),
+        object_position=(3.95, 4.10),
+        current_base=(3.70, 4.753, -math.pi / 2.0),
+        table_clearance=0.50,
+    )
+
+    assert approach.table_side == "x+"
+    assert approach.x == pytest.approx(3.95)
+    assert approach.y == pytest.approx(4.75)
+    assert approach.yaw == pytest.approx(-math.pi / 2.0)
+    assert approach.table_clearance == pytest.approx(0.50)
+    assert approach.object_distance == pytest.approx(0.65)
+    assert approach.translation == pytest.approx(0.25, abs=1e-3)
+
+
+def test_table_approach_keeps_the_waypoint_side_near_a_corner():
+    approach = table_approach_pose(
+        table_center=(0.0, 0.0),
+        table_yaw=0.0,
+        table_dimensions=(1.0, 2.0),
+        object_position=(0.1, 0.8),
+        current_base=(0.4, 1.4, 0.0),
+        table_clearance=0.5,
+    )
+
+    # The waypoint is closer to the +Y segment than to the +X segment.
+    assert approach.table_side == "y+"
+    assert (approach.x, approach.y) == pytest.approx((0.1, 1.5))
+    assert approach.object_distance == pytest.approx(0.7)
 
 
 def test_target_table_permission_preserves_robot_collision_matrix():

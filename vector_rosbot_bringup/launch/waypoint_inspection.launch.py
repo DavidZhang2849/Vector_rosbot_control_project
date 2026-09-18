@@ -1,11 +1,10 @@
 """Start Gazebo, RViz and continuous YOLO perception, then wait for the operator.
 
 This launch deliberately does **not** start the waypoint navigator. Once Gazebo,
-Nav2, RViz and the perception nodes are up, start the nine-waypoint inspection
+Nav2, RViz and the perception nodes are up, start the eight-waypoint inspection
 by hand in another terminal:
 
-    ros2 run vector_rosbot_navigation sequential_waypoint_navigator \
-      --ros-args -p use_sim_time:=true
+    ros2 run vector_rosbot_navigation sequential_waypoint_navigator
 
 The RGB-D camera and the YOLO detector stay enabled for the whole session and
 use the team weights under ``perception_data/wpr_yolo/weights/best.pt``; the
@@ -24,7 +23,9 @@ from launch.substitutions import (
     EnvironmentVariable,
     LaunchConfiguration,
     PathJoinSubstitution,
+    PythonExpression,
 )
+from launch_ros.actions import Node
 from launch_ros.substitutions import FindPackageShare
 
 
@@ -66,7 +67,7 @@ def generate_launch_description() -> LaunchDescription:
                 "start_waypoint_sequence",
                 default_value="false",
                 description=(
-                    "Keep this false to start the nine-waypoint navigator by "
+                    "Keep this false to start the eight-waypoint navigator by "
                     "hand with 'ros2 run vector_rosbot_navigation "
                     "sequential_waypoint_navigator' once Nav2 is active."
                 ),
@@ -90,8 +91,46 @@ def generate_launch_description() -> LaunchDescription:
             ),
             DeclareLaunchArgument(
                 "gz_world",
-                default_value="default",
-                description="Absolute world path, or 'default' for the WPR example world.",
+                description="Required absolute Gazebo world path.",
+            ),
+            DeclareLaunchArgument(
+                "gz_headless_mode",
+                default_value="false",
+                choices=["true", "false", "True", "False"],
+                description="Run the Gazebo server without its GUI window.",
+            ),
+            DeclareLaunchArgument(
+                "gpu_sensors",
+                default_value="true",
+                choices=["true", "false"],
+                description="Enable the Gazebo GPU camera and lidar sensors.",
+            ),
+            DeclareLaunchArgument("map_world_origin_x", default_value="-1.0"),
+            DeclareLaunchArgument("map_world_origin_y", default_value="-2.0"),
+            DeclareLaunchArgument("map_world_origin_yaw", default_value="0.0"),
+            DeclareLaunchArgument(
+                "odom_source",
+                default_value="gazebo",
+                choices=["wheels", "gazebo"],
+                description=(
+                    "Use project wheel odometry or an external simulation-only "
+                    "Gazebo ground-truth odometry source."
+                ),
+            ),
+            DeclareLaunchArgument(
+                "params_file",
+                default_value=PathJoinSubstitution(
+                    [
+                        FindPackageShare("vector_rosbot_navigation"),
+                        "config",
+                        "nav2_params.yaml",
+                    ]
+                ),
+            ),
+            DeclareLaunchArgument(
+                "odom_topic",
+                default_value="/odometry/ground_truth",
+                description="Odometry topic consumed by Nav2.",
             ),
             # Capture the caller's RViz choice before the simulation include
             # overwrites the shared ``rviz`` launch configuration.
@@ -103,8 +142,25 @@ def generate_launch_description() -> LaunchDescription:
                     "gz_world": LaunchConfiguration("gz_world"),
                     "map_file": map_file,
                     "rviz": "false",
+                    "gz_headless_mode": LaunchConfiguration("gz_headless_mode"),
+                    "gpu_sensors": LaunchConfiguration("gpu_sensors"),
+                    "map_world_origin_x": LaunchConfiguration("map_world_origin_x"),
+                    "map_world_origin_y": LaunchConfiguration("map_world_origin_y"),
+                    "map_world_origin_yaw": LaunchConfiguration("map_world_origin_yaw"),
+                    "odom_source": LaunchConfiguration("odom_source"),
                 },
                 IfCondition(LaunchConfiguration("start_simulation")),
+            ),
+            Node(
+                package="vector_rosbot_scoring",
+                executable="gazebo_odom",
+                parameters=[{"use_sim_time": True}],
+                output="screen",
+                condition=IfCondition(
+                    PythonExpression(
+                        ["'", LaunchConfiguration("odom_source"), "' == 'gazebo'"]
+                    )
+                ),
             ),
             _include(
                 "vector_rosbot_perception",
@@ -132,6 +188,8 @@ def generate_launch_description() -> LaunchDescription:
                     "start_waypoint_sequence": LaunchConfiguration(
                         "start_waypoint_sequence"
                     ),
+                    "params_file": LaunchConfiguration("params_file"),
+                    "odom_topic": LaunchConfiguration("odom_topic"),
                 },
             ),
         ]

@@ -68,7 +68,7 @@ ros2 launch vector_rosbot_navigation navigation.launch.py \
 | `rviz_config` | 本包 `rviz/navigation.rviz` | RViz 配置路径 |
 | `start_velocity_limiter` | `true` | 已由其他入口启动限速节点时设 `false` |
 | `start_named_client` | `true` | 保留原有房间名导航接口，可独立关闭 |
-| `start_waypoint_sequence` | `false` | 显式启用九个目标点的自动顺序导航 |
+| `start_waypoint_sequence` | `false` | 显式启用八个目标点的自动顺序导航 |
 
 仿真要求提供 `/scan`（LaserScan）、`/odometry/wheels`（Odometry）和 `odom → base_link → 激光坐标系` 的 TF。`wheel_odometry_tf` 从轮速里程计发布仿真所需 TF，并隔离全零 IMU 导致的无效厂商 EKF TF。`/robot_description` 用于 RViz 模型显示。AMCL 使用 `base_link` 和麦克纳姆底盘对应的 `OmniMotionModel`；基础导航只使用前进/转向，匹配现有限速器的横向速度上限 0。
 
@@ -104,7 +104,7 @@ controller_server / behavior_server
 | 局部地图 | 4 × 4 m，2.5 cm 栅格，10 Hz 更新 | 表示小物体并及时更新其位置 |
 | 全局地图 | 5 cm 栅格，5 Hz 更新 | 临时障碍参与全局重规划 |
 | 足迹 / padding | 0.40 m 外包圆 / 0.05 m | 两张地图一致；机械臂、载荷须收拢在此范围内 |
-| 膨胀半径 / 衰减系数 | 0.70 m / 3.0 | 让候选轨迹倾向保持较大间距；膨胀外圈属于软代价 |
+| 膨胀半径 / 衰减系数 | 0.55 m / 3.0 | 让候选轨迹倾向保持较大间距；膨胀外圈属于软代价 |
 | 前方路径评分范围 | 0.8 m | 先跟随附近绕行段，避免远端目标评分阻止必要的绕行 |
 | 轨迹采样 | 20 × 1 × 40 个速度，0.1 s 时间步长 | 最高速度下相邻预测点间距 1.5 cm |
 | 障碍标记 / 清除范围 | 3.0 / 3.5 m | 检测新物体，清除已移走物体的可见旧位置 |
@@ -163,13 +163,18 @@ ros2 topic pub --once /vector/navigation/request_region std_msgs/msg/String \
 
 仅运行原有客户端时使用 `start_nav2:=false`。该模式不会启动 AMCL、Nav2、RViz 或限速器。
 
-## 九点顺序导航
+## 八点顺序导航
 
 `sequential_waypoint_navigator` 按 `config/navigation.yaml` 中的 `route` 顺序，
 逐个向 Nav2 的 `/navigate_to_pose` action 发送 `regions.yaml` 中的位姿。当前
 `manage_camera` 默认为 `false`，因此目标成功后按 `wait_seconds` 等待；当前配置为
 2.0 秒，随后发送下一个目标，不执行其他到点操作。导航失败时停止序列，不会跳过
 失败点。
+
+每个航点的等待结束时会在 `/vector/navigation/sequence_status` 发布
+`observation_complete:<航点名>`。自动评分默认使用
+`observation_complete:living_room_scantable_4.2` 冻结物品坐标；这是当前八点路线
+中的第七个巡检航点。
 
 为防止普通导航启动时机器人意外运动，此功能默认关闭。确认仿真和定位已经就绪后
 显式启动：
@@ -185,12 +190,13 @@ ros2 launch vector_rosbot_navigation navigation.launch.py \
 ros2 topic echo /vector/navigation/sequence_status
 ```
 
-状态依次为 `ready`、`started`、`arrived`，完成全部九点后为 `complete`。
+状态依次为 `ready`、`started`、`arrived`，完成全部八点后为 `complete`。
 仅当显式设置 `manage_camera:=true` 时，到点期间才会发布 `camera_on` 和
 `camera_off`。完整仿真、视觉和导航可用
 统一入口启动：
 
 ```bash
 export VECTOR_YOLO_MODEL=/absolute/path/to/best.pt
-ros2 launch vector_rosbot_bringup waypoint_inspection.launch.py
+ros2 launch vector_rosbot_bringup waypoint_inspection.launch.py \
+  gz_world:=/absolute/path/to/world.sdf
 ```

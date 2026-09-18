@@ -5,6 +5,7 @@ from typing import DefaultDict, Dict, List
 
 import rclpy
 from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from std_srvs.srv import Trigger
 from vector_rosbot_interfaces.msg import (
     DetectedObject,
@@ -34,9 +35,9 @@ class ObjectCounter(Node):
         # A single empty string keeps this parameter typed as string[].
         self.declare_parameter("target_classes", [""])
         # Matches config/perception.yaml and the detector threshold.
-        self.declare_parameter("minimum_confidence", 0.90)
+        self.declare_parameter("minimum_confidence", 0.80)
         self.declare_parameter("deduplication_distance", 0.12)
-        self.declare_parameter("minimum_observations", 5)
+        self.declare_parameter("minimum_observations", 3)
 
         self.map_frame = str(self.get_parameter("map_frame").value).lstrip("/")
         self.minimum_confidence = float(
@@ -72,8 +73,16 @@ class ObjectCounter(Node):
         self.markers_publisher = self.create_publisher(
             MarkerArray, markers_topic, 10
         )
+        # This is a final accumulated result, not a sensor stream. Retain its
+        # latest snapshot so an answer_writer that starts just after targets
+        # are configured still receives the required empty/non-empty result.
+        stable_objects_qos = QoSProfile(
+            depth=1,
+            reliability=ReliabilityPolicy.RELIABLE,
+            durability=DurabilityPolicy.TRANSIENT_LOCAL,
+        )
         self.stable_objects_publisher = self.create_publisher(
-            DetectedObjectArray, stable_objects_topic, 10
+            DetectedObjectArray, stable_objects_topic, stable_objects_qos
         )
         self.target_service = self.create_service(
             SetTaskTargets,
@@ -98,7 +107,23 @@ class ObjectCounter(Node):
             return response
 
         self.target_classes = targets
-        self._clear_tracks()
+        # Keep already observed instances of the requested classes. The manual
+        # scoring command may be started after navigation has begun (or even
+        # just after it completed); discarding these live observations here
+        # would turn an otherwise valid run into an empty answer.
+        retained = defaultdict(list)
+        for name in targets:
+            retained[name] = list(self.tracked.get(name, []))
+        self.tracked = retained
+        retained_ids = [
+            int(track["marker_id"])
+            for tracks in retained.values()
+            for track in tracks
+        ]
+        self.next_marker_id = max(retained_ids, default=-1) + 1
+        delete_all = Marker()
+        delete_all.action = Marker.DELETEALL
+        self.markers_publisher.publish(MarkerArray(markers=[delete_all]))
         response.accepted = True
         response.message = f"Targets set to: {', '.join(targets)}"
         self.get_logger().info(response.message)

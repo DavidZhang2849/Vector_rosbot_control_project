@@ -15,7 +15,6 @@ sequential_waypoint_navigator:
     wait_seconds: 2.0
     route:
       - living_room_scantable_1.1
-      - living_room_scantable_1.2
       - living_room_scantable_2.1
       - living_room_scantable_2.2
       - living_room_scantable_3.1

@@ -2,48 +2,90 @@
 
 这是 Vector 队用于 2026 东南大学 RoboCup@Home 校赛的 ROS 2 中央仓库。它只保存团队自研的上层代码；ROSbot、OpenMANIPULATOR-X、Gazebo 等厂商代码通过 `dependencies.repos` 管理，不复制进本仓库。
 
-当前版本已接入 DWB 实时避障导航和 RGB-D YOLO 三维识别。五点巡检期间相机与
-YOLO 识别全程保持开启，使用团队权重 `best.pt` 持续检测有效距离内的物体；
-航点导航由操作员在仿真和 RViz 就绪后手动启动。真实抓取算法仍需继续完成。
+当前版本已接入 DWB 实时避障导航、八航点 RGB-D YOLO 三维识别、自动评分 JSON
+和指定物品机械臂抓取。相机与 YOLO 在巡检期间全程开启；各阶段由操作员按下述
+四条 ROS 2 命令依次启动。
 
-## 五航点相机巡检
+## 比赛仿真手动指令链
 
-第一步，用一个 launch 启动 Gazebo 仿真世界、Nav2、RViz（`navigation.rviz`）以及
-持续运行的 RGB-D YOLO 识别。模型默认使用团队权重
-`perception_data/wpr_yolo/weights/best.pt`，无需再手动 export：
+每个终端先执行：
 
 ```bash
+source /opt/ros/humble/setup.bash
+source ~/wpr_ros2_ws/install/setup.bash
 source ~/husarion_rosbot_ws/install/setup.bash
+```
+
+### 1. 启动仿真、Nav2、视觉与真值里程计
+
+`gz_world` 是唯一必填参数，必须给出绝对路径：
+
+```bash
 ros2 launch vector_rosbot_bringup waypoint_inspection.launch.py \
   gz_world:=/home/steno/wpr_ros2_ws/src/wpr_simulation_ros2/worlds/example.world
 ```
 
-该 launch **不会**自动开始巡检，会一直等待操作员。等 Gazebo、Nav2 和 RViz 就绪
-后，在另一个终端启动五航点导航：
+该入口默认使用 `/odometry/ground_truth`，并保证不会同时启动轮式
+`odom -> base_link` 发布者。可选参数包括：
+
+- `rviz:=false`：不启动 RViz。
+- `gz_headless_mode:=true`：不显示 Gazebo GUI。
+- `model_path:=/absolute/best.pt`：覆盖默认 YOLO 权重。
+- `odom_source:=wheels odom_topic:=/odometry/wheels`：改用轮式里程计。
+
+### 2. 启动八航点巡检
+
+等待 Nav2 就绪后，在第二个终端执行；仿真时间已作为该可执行程序的默认值：
 
 ```bash
-source ~/husarion_rosbot_ws/install/setup.bash
-ros2 run vector_rosbot_navigation sequential_waypoint_navigator --ros-args -p use_sim_time:=true
+ros2 run vector_rosbot_navigation sequential_waypoint_navigator
 ```
 
-导航节点会先确认 Nav2 的 `bt_navigator` 已进入 active 状态，再发送第一个航点，
-避免目标被拒。也可用 `model_path:=/absolute/path/to/model.pt` 或
-`VECTOR_YOLO_MODEL` 覆盖默认权重。正式比赛的专用类别必须使用团队训练的
-`best.pt`。启动前可运行完整环境检查：
+可用 `--ros-args -p wait_seconds:=8.0` 修改每个航点的观察时间。保持该终端运行，
+每个航点的观察结束状态都会发布给评分节点。
+
+### 3. 指定任意数量的物品，自动写答案并评分
+
+航点导航启动后，尽快在第三个终端输入一个或多个英文类别名。类别使用英文逗号
+分隔，不能为空，并且规范化后的名称不能重复：
 
 ```bash
-./src/vector_rosbot_control_project/scripts/check_environment.sh --perception
+ros2 run vector_rosbot_scoring score_objects apple,bowl,coke_can
 ```
 
-相机与识别节点在 launch 启动后立即订阅 RGB、配准深度及 CameraInfo，并在整个
-导航过程中持续推理，不再按航点开关。RViz 已经配置好 YOLO 可视化：`YOLO Objects`
-显示 `/vector/perception/markers`，`YOLO Detections (debug)` 显示
-`/vector/perception/debug_markers`，`YOLO Debug Image` 显示带框的
-`/vector/perception/debug_image`。识别候选依次通过置信度、框尺寸、有效深度、
-支撑面凸起量和 `map` 真实高度五级过滤：`maximum_depth: 1.45` 只保留车前目标
-桌面的范围；桌面在 0.78 m，因此真实高度低于 0.70 m 的桌腿、桌腿空隙候选和高于
-1.20 m 的背景候选都会被丢弃。计数器需连续 3 次观测，并在 `map` 平面内以 0.12 m
-合并同一物体，避免跨帧和相邻航点重复计数。
+该命令会把目标类别下发给计数器，并保留巡检过程中已经观察到的目标。默认在第七
+个巡检航点 `living_room_scantable_4.2` 的 2 秒观察结束时冻结稳定目标坐标，立即
+写入 `scoring_output/submissions/1_answer.json` 并调用官方评分器。冻结后产生的
+视觉结果不会再进入本次 JSON。评分命令必须在该冻结时刻之前启动；若到整段导航
+结束仍未收到冻结事件，命令会报错退出，不会拿更晚的视觉结果补写答案。
+
+评分入口的可选参数：
+
+- `--group-number 2`：修改答案文件中的组号，默认 `1`。
+- `--output-directory /absolute/dir`：修改答案目录。
+- `--ground-truth /absolute/truth.json`：选择本轮真值。
+- `--scorer /absolute/score_submission.py`：选择官方评分程序。
+- `--freeze-waypoint NAME`：修改冻结航点，默认 `living_room_scantable_4.2`。
+- `--no-score`：只写答案，不运行本地评分。
+
+官方目录自带的 `example_ground_truth.json` 仅包含 `apple`、`coke_can` 两类，适合
+旧示例而不适合其他类别组合。正式评分时用 `--ground-truth` 指向裁判提供、且类别
+与本次输入名称完全一致的真值文件；仅验证写答案链路时可使用 `--no-score`。
+
+### 4. 到达最终航点后抓取指定物品
+
+在评分 JSON 已写出且底盘停止后，在第四个终端输入一个物品名称：
+
+```bash
+ros2 run vector_rosbot_manipulation pick_object apple
+```
+
+该命令默认实际执行机械臂和夹爪动作。首次验证新物品或新场景时先使用
+`--plan-only`，只规划、不运动：
+
+```bash
+ros2 run vector_rosbot_manipulation pick_object apple --plan-only
+```
 
 运行时可检查：
 
@@ -79,6 +121,7 @@ ros2 topic echo /vector/perception/stable_objects
 | `vector_rosbot_description` | 团队自定义传感器/安装 TF overlay | 示例 Xacro |
 | `vector_rosbot_simulation` | ROSbot XL + 机械臂仿真入口 | 厂商 launch 包装层 |
 | `vector_rosbot_bringup` | demo 和整场比赛的一键启动入口 | 初始 launch |
+| `vector_rosbot_scoring` | 仿真真值里程计、角点发布、自动答案触发与评分预检 | 本机仿真可用，见[使用说明](vector_rosbot_scoring/README.md) |
 
 系统关系和话题命名见 [docs/architecture.md](docs/architecture.md)，自定义接口见 [docs/interfaces.md](docs/interfaces.md)。
 

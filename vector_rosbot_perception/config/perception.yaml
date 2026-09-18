@@ -11,13 +11,12 @@ object_counter:
     map_frame: map
     # Keep one empty item so ROS 2 infers string[]; the node filters it out.
     target_classes: [""]
-    # Inclusive precision-first threshold. Real objects normally score 0.95+
-    # from both views, so only confidence >= 0.90 enters tracking/counting.
-    minimum_confidence: 0.90
+    # Inclusive gate: only confidence >= 0.80 enters tracking/counting.
+    minimum_confidence: 0.80
     # Maximum map-frame drift when matching the same physical object.
     deduplication_distance: 0.12
     # Require repeated observations before publishing a scoring candidate.
-    minimum_observations: 5
+    minimum_observations: 3
 
 mock_detector:
   ros__parameters:

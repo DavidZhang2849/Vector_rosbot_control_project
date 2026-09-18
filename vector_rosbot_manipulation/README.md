@@ -93,13 +93,15 @@ ros2 run vector_rosbot_manipulation inspect_planning_scene
 
 ## YOLO 自动目标最小抓取
 
-`manual_minimal_pick` 每次只处理一个目录物体，启动时只需给出
-`object_name` 和 `execute`。节点从 `/vector/perception/detections_3d` 等待
+`pick_object` 每次只处理一个目录物体，命令行只需给出物品名称；默认实际执行，
+`--plan-only` 可切换为只规划。节点从 `/vector/perception/detections_3d` 等待
 YOLO/RGB-D 三维检测，不再接受手动 XYZ。当前流程为：
 
 ```text
 检查底盘停止 -> 匹配名称/置信度 -> 收集 3 帧稳定检测
--> 转换到 MoveIt planning frame -> 校验桌面抓取区域 -> 加入桌面
+-> 计算当前桌边的目标对齐位姿 -> folded 状态下由 Nav2 短距离二次定位
+-> 停稳后丢弃移动期间检测并重新收集 3 帧 -> 转换到 MoveIt planning frame
+-> 校验桌面抓取区域 -> 加入桌面
 -> 预规划展开、抓取和折叠的全部路径 -> 张开夹爪 -> 展开到抓取准备姿态
 -> 按 profile 选择侧抓或顶抓接近 -> 加入目标碰撞体 -> 闭合夹爪
 -> 验证双侧接触和稳定失速 -> 将物体附着到末端
@@ -133,6 +135,16 @@ mesh 在运行时读取原始 COLLADA POSITION、单位、scale 和 SDF 局部�
 
 若物体超出桌面有效区、夹爪宽度不足、IK 不可达或 MoveIt 规划失败，仍会安全返回
 `无法完成规划`。
+
+实际执行（`execute=true`）时，节点会在最后餐厅航点基础上按所选物体做一次局部
+底盘修正。它保持最后航点所在的同一桌边，只沿桌边对齐物体并朝向物体，不会绕到
+另一侧破坏“物体正对机器人”的抓取假设。默认底盘中心始终位于桌面 footprint 外
+`0.50 m`；该值大于当前 Nav2 的 `robot_radius=0.40 m` 加
+`footprint_padding=0.05 m`，并限制最多移动 `0.80 m`。候选位姿先通过解析 IK 的
+完整接近/抬升检查；底盘导航时机械臂必须保持 folded，Nav2 成功且底盘停稳后才按
+新 TF 重建桌面并重新读取 YOLO。随后仍须通过 MoveIt 的 expanded、接近、抬升和
+折叠全路径预规划，因而底盘到位但 expanded 与桌面碰撞时不会执行机械臂动作。
+`--plan-only` 不移动底盘，只验证当前位置的抓取规划。
 
 ### 顶抓姿态：40°~60° 侧上方接近
 
@@ -186,19 +198,19 @@ URDF 并逐项比对的测试，模型改动而参数未同步时会直接失败
 （`(0°, -84°, 80°, 28°)`，与 `folded_joint_positions` 一致），
 `manipulator.launch.py` 在 `use_sim:=true` 时请求的命名状态现在真实存在。
 
-默认只规划不运动。确保 YOLO 节点正在发布三维检测后运行：
+完整手动流程到达最终航点后，直接按物品名称执行抓取：
 
 ```bash
-ros2 launch vector_rosbot_manipulation manual_minimal_pick.launch.py \
-  object_name:=tomato_soup_can execute:=false
+ros2 run vector_rosbot_manipulation pick_object tomato_soup_can
 ```
 
-确认 RViz 中桌面、路径、TCP 和夹爪方向正确，且机器人周围无人后，才显式启用执行：
+首次验证新物品时先只规划、不运动：
 
 ```bash
-ros2 launch vector_rosbot_manipulation manual_minimal_pick.launch.py \
-  object_name:=tomato_soup_can execute:=true
+ros2 run vector_rosbot_manipulation pick_object tomato_soup_can --plan-only
 ```
+
+底层 `manual_minimal_pick.launch.py` 仍保留给调试人员，可显式设置完整 ROS 参数。
 
 抬升“最大限位”是保持抓取姿态、所有关节留有 `0.01 rad` 余量且不
 超过 `lift_ceiling_z` 的最高可达位置，并额外保留 `0.01 m` 竖直安全余量，不会命令

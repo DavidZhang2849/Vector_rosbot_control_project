@@ -38,6 +38,8 @@ from .detector_backend import Detection2D, YoloDetectorBackend
 from .tabletop_filters import (
     combined_support_rejection_reason,
     depth_bimodality_rejection_reason,
+    distance_relaxed_minimum,
+    occlusion_step_rejection_reason,
     support_ring_point_cloud,
     target_up_in_source_frame,
     validate_tabletop_candidate,
@@ -58,6 +60,18 @@ class RgbdYoloNode(Node):
         self.surface_filter_enabled = bool(self.get_parameter("surface_filter_enabled").value)
         self.minimum_surface_clearance = float(
             self.get_parameter("minimum_surface_clearance").value
+        )
+        self.filter_relaxation_start_depth = float(
+            self.get_parameter("filter_relaxation_start_depth").value
+        )
+        self.filter_relaxation_full_depth = float(
+            self.get_parameter("filter_relaxation_full_depth").value
+        )
+        self.far_minimum_surface_clearance = float(
+            self.get_parameter("far_minimum_surface_clearance").value
+        )
+        self.far_table_plane_minimum_inlier_ratio = float(
+            self.get_parameter("far_table_plane_minimum_inlier_ratio").value
         )
         self.support_ring_scale = float(self.get_parameter("support_ring_scale").value)
         self.minimum_support_pixels = int(self.get_parameter("minimum_support_pixels").value)
@@ -111,6 +125,12 @@ class RgbdYoloNode(Node):
         )
         self.maximum_height_above_table = float(
             self.get_parameter("maximum_height_above_table").value
+        )
+        self.occlusion_step_filter_enabled = bool(
+            self.get_parameter("occlusion_step_filter_enabled").value
+        )
+        self.minimum_occlusion_step = float(
+            self.get_parameter("minimum_occlusion_step").value
         )
         self.table_hull_minimum_area = float(
             self.get_parameter("table_hull_minimum_area").value
@@ -221,8 +241,8 @@ class RgbdYoloNode(Node):
         self.declare_parameter("model_path", "")
         self.declare_parameter("device", "cpu")
         self.declare_parameter("image_size", 512)
-        # Matches config/yolo_tf_debug.yaml; real objects normally score 0.95+.
-        self.declare_parameter("confidence_threshold", 0.90)
+        # Matches config/yolo_tf_debug.yaml and the counter acceptance threshold.
+        self.declare_parameter("confidence_threshold", 0.80)
         self.declare_parameter("target_classes", ["apple", "banana", "bowl"])
         self.declare_parameter("rgb_topic", "/overhead_camera/color/image_raw")
         self.declare_parameter(
@@ -238,7 +258,11 @@ class RgbdYoloNode(Node):
         self.declare_parameter("maximum_depth", 5.0)
         self.declare_parameter("roi_scale", 0.50)
         self.declare_parameter("surface_filter_enabled", True)
-        self.declare_parameter("minimum_surface_clearance", 0.015)
+        self.declare_parameter("minimum_surface_clearance", 0.020)
+        self.declare_parameter("filter_relaxation_start_depth", 1.10)
+        self.declare_parameter("filter_relaxation_full_depth", 1.50)
+        self.declare_parameter("far_minimum_surface_clearance", 0.005)
+        self.declare_parameter("far_table_plane_minimum_inlier_ratio", 0.30)
         self.declare_parameter("support_ring_scale", 1.35)
         self.declare_parameter("minimum_support_pixels", 50)
         self.declare_parameter("support_minimum_depth", 0.20)
@@ -258,6 +282,12 @@ class RgbdYoloNode(Node):
         self.declare_parameter("table_plane_minimum_inlier_ratio", 0.45)
         self.declare_parameter("minimum_height_above_table", 0.015)
         self.declare_parameter("maximum_height_above_table", 0.65)
+        # A detection that really stands on the scanned table must have that
+        # table (or its own base) directly below its contact point. An object
+        # on a table *behind* the scanned one pokes out above the scanned
+        # table's far edge, so the rows underneath show the much nearer table.
+        self.declare_parameter("occlusion_step_filter_enabled", True)
+        self.declare_parameter("minimum_occlusion_step", 0.35)
         self.declare_parameter("table_hull_minimum_area", 0.002)
         self.declare_parameter("table_hull_margin", 0.005)
         self.declare_parameter("geometry_filter_enabled", True)
@@ -498,6 +528,25 @@ class RgbdYoloNode(Node):
             if depth is None:
                 self._draw_detection(debug_image, detection, "no valid depth", (0, 0, 255))
                 continue
+            effective_minimum_clearance = distance_relaxed_minimum(
+                depth,
+                self.filter_relaxation_start_depth,
+                self.filter_relaxation_full_depth,
+                self.minimum_surface_clearance,
+                self.far_minimum_surface_clearance,
+            )
+            effective_minimum_plane_ratio = distance_relaxed_minimum(
+                depth,
+                self.filter_relaxation_start_depth,
+                self.filter_relaxation_full_depth,
+                self.table_plane_minimum_inlier_ratio,
+                self.far_table_plane_minimum_inlier_ratio,
+            )
+            distance_relaxed = (
+                effective_minimum_clearance < self.minimum_surface_clearance
+                or effective_minimum_plane_ratio
+                < self.table_plane_minimum_inlier_ratio
+            )
             bimodality_reason = None
             if self.depth_bimodality_filter_enabled:
                 bimodality_reason = depth_bimodality_rejection_reason(
@@ -546,7 +595,7 @@ class RgbdYoloNode(Node):
                 if not self.table_plane_filter_enabled:
                     surface_reason = combined_support_rejection_reason(
                         clearance,
-                        self.minimum_surface_clearance,
+                        effective_minimum_clearance,
                         False,
                     )
                     if surface_reason is not None:
@@ -625,7 +674,7 @@ class RgbdYoloNode(Node):
                     self.table_plane_distance_threshold,
                     self.table_plane_maximum_tilt_degrees,
                     self.table_plane_minimum_inliers,
-                    self.table_plane_minimum_inlier_ratio,
+                    effective_minimum_plane_ratio,
                     self.minimum_height_above_table,
                     self.maximum_height_above_table,
                     self.table_hull_minimum_area,
@@ -633,7 +682,7 @@ class RgbdYoloNode(Node):
                 )
                 support_reason = combined_support_rejection_reason(
                     clearance,
-                    self.minimum_surface_clearance,
+                    effective_minimum_clearance,
                     True,
                     table_result,
                 )
@@ -641,6 +690,12 @@ class RgbdYoloNode(Node):
                     edge_text = ""
                     if bimodality_reason is not None:
                         edge_text = f"depth edge {bimodality_reason}; "
+                    if distance_relaxed:
+                        edge_text += (
+                            f"far thresholds clearance>="
+                            f"{effective_minimum_clearance:.3f}m, plane ratio>="
+                            f"{effective_minimum_plane_ratio:.2f}; "
+                        )
                     self._draw_detection(
                         debug_image,
                         detection,
@@ -649,6 +704,30 @@ class RgbdYoloNode(Node):
                     )
                     continue
                 plane_height = table_result.object_height
+
+            # Scene-consistency gate: the local ring and plane checks only prove
+            # that the candidate stands on *some* horizontal surface of about
+            # the right height. A box on the next table, seen over the scanned
+            # table's far edge, satisfies all of them. Such a detection is
+            # occluded - the rows directly below its contact point show the
+            # much nearer scanned table - while a real object on the scanned
+            # table always has that table below its base.
+            if self.occlusion_step_filter_enabled:
+                occlusion_reason = occlusion_step_rejection_reason(
+                    depth_image,
+                    depth_msg.encoding,
+                    bounds,
+                    depth,
+                    self.minimum_occlusion_step,
+                )
+                if occlusion_reason is not None:
+                    self._draw_detection(
+                        debug_image,
+                        detection,
+                        f"occluded rejected; {occlusion_reason}",
+                        (0, 165, 255),
+                    )
+                    continue
 
             # Real-coordinate gate: an object that only ever appears on a
             # tabletop cannot sit under the table. Table legs and the gap
@@ -687,13 +766,18 @@ class RgbdYoloNode(Node):
             clearance_text = ""
             if clearance is not None:
                 clearance_text = f" clearance={clearance:.3f}m"
-                if clearance < self.minimum_surface_clearance:
+                if clearance < effective_minimum_clearance:
                     clearance_text += " plane-pass"
             plane_text = ""
             if plane_height is not None:
                 plane_text = f" table_h={plane_height:.3f}m"
             if bimodality_reason is not None:
                 plane_text += " edge-checked"
+            if distance_relaxed:
+                plane_text += (
+                    f" far-pass(c={effective_minimum_clearance:.3f},"
+                    f"p={effective_minimum_plane_ratio:.2f})"
+                )
             self._draw_detection(
                 debug_image,
                 detection,

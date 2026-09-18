@@ -1,9 +1,11 @@
 # vector_rosbot_bringup
 
-两个入口：
+三个入口：
 
 - `demo.launch.py`：不启动 Gazebo、不移动机器人，以假检测和 dry-run 状态机验证接口。
 - `competition.launch.py`：组合仿真、底盘、导航、视觉、机械臂、状态机和诊断。
+- `waypoint_inspection.launch.py`：手动比赛链第一步；必须给出 `gz_world`，默认启动
+  真值里程计、Nav2 和持续视觉。完整四步命令及可选参数见仓库根目录 README。
 
 安全起步：
 
@@ -22,4 +24,3 @@ ros2 launch vector_rosbot_bringup competition.launch.py \
 - 真实 detector 输出 map-frame 目标；
 - 真实 PickPlace server 通过仿真回归；
 - `dry_run:=false`，并由允许的 start 机制触发。
-

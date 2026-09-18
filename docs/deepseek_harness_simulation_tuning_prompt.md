@@ -243,7 +243,7 @@ WPR 世界在工作区外。需要改 world 时，将实验副本和必要说明
 - Nav2 controller 20 Hz，RPP `desired_linear_vel=0.2`、lookahead 0.6、旋转对准速度 0.5、`max_angular_accel=0.6`。部分 YAML 字段可能不属于本机 Humble 插件的有效参数；用参数声明/插件实现核实，不能把“YAML 中存在”当“算法实际使用”。
 - Nav2 velocity smoother 20 Hz、`OPEN_LOOP`，`max_velocity=[0.2,0.0,0.1]`、`min_velocity=[-0.2,0.0,-0.1]`、`max_accel=[0.1,0.0,0.2]`、`max_decel=[-0.1,0.0,-0.2]`。**目前最终导航角速度可能被卡在 0.1 rad/s**，不能仅把 RPP 旋转速度调高就认为已加速。
 - Goal checker：位置 0.15 m、yaw 0.2 rad；progress checker：0.05 m / 30 s。这些是当前配置，不是底盘标定精度标准。
-- 全局/局部 costmap：`robot_radius=0.4`、padding 0.02、inflation radius 0.6、cost scaling 3.0、resolution 0.05；局部 3×3 m，更新/发布 5/2 Hz，全局 3/1 Hz。
+- 全局/局部 costmap：`robot_radius=0.4`、padding 0.02、inflation radius 0.55、cost scaling 3.0、resolution 0.05；局部 3×3 m，更新/发布 5/2 Hz，全局 3/1 Hz。
 - 全局是 static + inflation；局部是 static + obstacle + inflation。局部 scan `expected_update_rate=0.5` 是容许观测间隔的秒值，不能当作 0.5 Hz。
 - 放大底盘、机械臂、上方相机支架都可能影响包络。应实测完整机器人在导航姿态下的 footprint，必要时同步调整两套 costmap；不能缩小 footprint 换取穿过狭窄区域的假成功。
 

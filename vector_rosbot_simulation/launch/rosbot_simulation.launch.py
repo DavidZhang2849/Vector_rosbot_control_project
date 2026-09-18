@@ -20,9 +20,14 @@ from launch.actions import (
     SetEnvironmentVariable,
     TimerAction,
 )
+from launch.conditions import IfCondition
 from launch.event_handlers import OnShutdown
 from launch.launch_description_sources import PythonLaunchDescriptionSource
-from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
+from launch.substitutions import (
+    LaunchConfiguration,
+    PathJoinSubstitution,
+    PythonExpression,
+)
 from launch_ros.actions import Node, SetRemap
 from launch_ros.substitutions import FindPackageShare
 
@@ -319,6 +324,11 @@ def launch_setup(context):
         Node(
             package="vector_rosbot_mapping",
             executable="wheel_odometry_tf",
+            condition=IfCondition(
+                PythonExpression(
+                    ["'", LaunchConfiguration("odom_source"), "' == 'wheels'"]
+                )
+            ),
             parameters=[
                 {
                     "use_sim_time": True,
@@ -556,6 +566,16 @@ def generate_launch_description() -> LaunchDescription:
                     "Interpolated odom -> base_link TF rate in Hz; must be at "
                     "least as high as lidar_rate (60 Hz now, so 100 Hz keeps the "
                     "documented margin)."
+                ),
+            ),
+            DeclareLaunchArgument(
+                "odom_source",
+                default_value="wheels",
+                choices=["wheels", "gazebo"],
+                description=(
+                    "wheels: publish odom -> base_link from /odometry/wheels; "
+                    "gazebo: leave that transform to the simulation-only "
+                    "ground-truth odometry node."
                 ),
             ),
             DeclareLaunchArgument("robot_model", default_value="rosbot_xl"),
