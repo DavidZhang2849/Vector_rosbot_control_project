@@ -20,12 +20,12 @@ NAVIGATION_CONFIG = Path(__file__).parents[1] / "config" / "navigation.yaml"
 NAV2_CONFIG = Path(__file__).parents[1] / "config" / "nav2_params.yaml"
 
 
-def test_configured_route_has_nine_verified_waypoints():
+def test_configured_route_has_eight_verified_waypoints():
     frame_id, regions = load_verified_route(REGIONS_FILE, DEFAULT_ROUTE)
 
     assert frame_id == "map"
     assert list(regions) == DEFAULT_ROUTE
-    assert len(regions) == 9
+    assert len(regions) == 8
 
 
 def test_unverified_waypoint_is_rejected(tmp_path):

@@ -27,6 +27,7 @@ __pycache__/
 *.engine
 datasets/
 weights/
+/scoring_output/
 
 # Secrets and machine-specific settings
 .env

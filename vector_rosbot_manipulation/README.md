@@ -93,8 +93,8 @@ ros2 run vector_rosbot_manipulation inspect_planning_scene
 
 ## YOLO 自动目标最小抓取
 
-`manual_minimal_pick` 每次只处理一个目录物体，启动时只需给出
-`object_name` 和 `execute`。节点从 `/vector/perception/detections_3d` 等待
+`pick_object` 每次只处理一个目录物体，命令行只需给出物品名称；默认实际执行，
+`--plan-only` 可切换为只规划。节点从 `/vector/perception/detections_3d` 等待
 YOLO/RGB-D 三维检测，不再接受手动 XYZ。当前流程为：
 
 ```text
@@ -186,19 +186,19 @@ URDF 并逐项比对的测试，模型改动而参数未同步时会直接失败
 （`(0°, -84°, 80°, 28°)`，与 `folded_joint_positions` 一致），
 `manipulator.launch.py` 在 `use_sim:=true` 时请求的命名状态现在真实存在。
 
-默认只规划不运动。确保 YOLO 节点正在发布三维检测后运行：
+完整手动流程到达最终航点后，直接按物品名称执行抓取：
 
 ```bash
-ros2 launch vector_rosbot_manipulation manual_minimal_pick.launch.py \
-  object_name:=tomato_soup_can execute:=false
+ros2 run vector_rosbot_manipulation pick_object tomato_soup_can
 ```
 
-确认 RViz 中桌面、路径、TCP 和夹爪方向正确，且机器人周围无人后，才显式启用执行：
+首次验证新物品时先只规划、不运动：
 
 ```bash
-ros2 launch vector_rosbot_manipulation manual_minimal_pick.launch.py \
-  object_name:=tomato_soup_can execute:=true
+ros2 run vector_rosbot_manipulation pick_object tomato_soup_can --plan-only
 ```
+
+底层 `manual_minimal_pick.launch.py` 仍保留给调试人员，可显式设置完整 ROS 参数。
 
 抬升“最大限位”是保持抓取姿态、所有关节留有 `0.01 rad` 余量且不
 超过 `lift_ceiling_z` 的最高可达位置，并额外保留 `0.01 m` 竖直安全余量，不会命令

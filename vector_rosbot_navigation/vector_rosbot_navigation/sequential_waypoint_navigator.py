@@ -1,6 +1,6 @@
 """Navigate through verified named poses, dwelling between Nav2 goals.
 
-The nine-waypoint inspection keeps the RGB-D camera and the YOLO detector
+The eight-waypoint inspection keeps the RGB-D camera and the YOLO detector
 enabled for the whole run, so by default this node never touches the
 ``/vector/perception/set_enabled`` gate. Set ``manage_camera:=true`` to restore
 the old per-waypoint open/close behaviour.
@@ -18,13 +18,14 @@ from lifecycle_msgs.srv import GetState
 from nav2_msgs.action import NavigateToPose
 from rclpy.action import ActionClient
 from rclpy.node import Node
+from rclpy.parameter import Parameter
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from std_msgs.msg import String
 from std_srvs.srv import SetBool
 
 
 DEFAULT_ROUTE = [
     "living_room_scantable_1.1",
-    "living_room_scantable_1.2",
     "living_room_scantable_2.1",
     "living_room_scantable_2.2",
     "living_room_scantable_3.1",
@@ -142,8 +143,13 @@ class SequentialWaypointNavigator(Node):
         self.maximum_goal_retries = max(
             0, int(self.get_parameter("maximum_goal_retries").value)
         )
+        status_qos = QoSProfile(
+            depth=1,
+            reliability=ReliabilityPolicy.RELIABLE,
+            durability=DurabilityPolicy.TRANSIENT_LOCAL,
+        )
         self.status_publisher = self.create_publisher(
-            String, str(self.get_parameter("status_topic").value), 10
+            String, str(self.get_parameter("status_topic").value), status_qos
         )
         self.client = ActionClient(
             self,
@@ -408,7 +414,11 @@ class SequentialWaypointNavigator(Node):
 
 def main(args=None) -> None:
     rclpy.init(args=args)
-    node = SequentialWaypointNavigator()
+    # This executable is the manual simulation entry point. Make the documented
+    # command work without an extra ``--ros-args -p use_sim_time:=true`` suffix.
+    node = SequentialWaypointNavigator(
+        parameter_overrides=[Parameter("use_sim_time", value=True)]
+    )
     try:
         rclpy.spin(node)
     except KeyboardInterrupt:

@@ -16,6 +16,7 @@
   <exec_depend>vector_rosbot_mapping</exec_depend>
   <exec_depend>vector_rosbot_navigation</exec_depend>
   <exec_depend>vector_rosbot_perception</exec_depend>
+  <exec_depend>vector_rosbot_scoring</exec_depend>
   <exec_depend>vector_rosbot_simulation</exec_depend>
   <exec_depend>vector_rosbot_task_manager</exec_depend>
 

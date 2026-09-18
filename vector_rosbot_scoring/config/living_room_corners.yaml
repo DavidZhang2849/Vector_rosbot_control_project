@@ -1,0 +1,9 @@
+# Manually measured in the project's default /map frame from the referee image.
+# All object positions written beside these corners must remain in this same map
+# frame. The official scorer performs the map -> Gazebo-world rigid transform.
+frame_id: map
+corners:
+  C_0: {x: -3.88, y: 2.31}
+  C_1: {x: -3.88, y: -1.94}
+  C_2: {x: 1.97, y: -1.94}
+  C_3: {x: 1.97, y: 1.65}

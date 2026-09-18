@@ -1,6 +1,7 @@
 import rclpy
 from rclpy.parameter import Parameter
 from vector_rosbot_interfaces.msg import DetectedObject, DetectedObjectArray
+from vector_rosbot_interfaces.srv import SetTaskTargets
 
 from vector_rosbot_perception.object_counter import ObjectCounter
 
@@ -172,6 +173,38 @@ def test_same_position_uses_highest_confidence_across_predicted_classes():
         assert winner["confidence"] == 0.99
         assert winner["position"][:2] == (1.03, 2.00)
         assert len(node._confirmed_tracks("bowl")) == 1
+    finally:
+        node.destroy_node()
+        rclpy.shutdown()
+
+
+def test_setting_targets_retains_already_observed_requested_classes():
+    rclpy.init()
+    node = ObjectCounter(
+        parameter_overrides=[
+            Parameter("target_classes", value=[""]),
+            Parameter("minimum_observations", value=1),
+        ]
+    )
+    try:
+        frame = DetectedObjectArray()
+        frame.header.frame_id = "map"
+        frame.objects = [
+            _detection("apple_seen", 1.0, 2.0, class_name="apple"),
+            _detection("banana_seen", 2.0, 2.0, class_name="banana"),
+        ]
+        node._on_detections(frame)
+
+        request = SetTaskTargets.Request()
+        request.target_classes = ["apple", "coke_can"]
+        response = SetTaskTargets.Response()
+        node._set_targets(request, response)
+
+        assert response.accepted
+        assert len(node.tracked["apple"]) == 1
+        assert node.tracked["apple"][0]["tracking_id"] == "apple_seen"
+        assert node.tracked["banana"] == []
+        assert node.tracked["coke_can"] == []
     finally:
         node.destroy_node()
         rclpy.shutdown()

@@ -5,10 +5,13 @@ rgbd_yolo_node:
     # best.pt) or by VECTOR_YOLO_MODEL. Do not add a node-scoped ``model_path``
     # here: a node-scoped entry shadows the launch-provided wildcard value.
     device: cpu
-    image_size: 640
+    # The small tabletop objects are materially more stable at 1280 in the
+    # example world. Keep the rate at 1 Hz to bound CPU load during Nav2 startup.
+    image_size: 1280
     # Precision first: real tabletop objects normally score 0.95+ from both
-    # views. Keep only >=0.90 candidates and match the counter threshold.
-    confidence_threshold: 0.90
+    # views. The 0.75 detector gate keeps weaker views visible for diagnostics;
+    # the counter's 0.90 gate remains the precision threshold for final results.
+    confidence_threshold: 0.75
     target_classes:
       - apple
       - banana
@@ -109,7 +112,7 @@ rgbd_yolo_node:
     # plus the ~0.78 m tabletop, otherwise it would reject the same tall object.
     maximum_object_height: 1.50
     sync_slop: 0.08
-    inference_rate: 2.0
+    inference_rate: 1.0
     # enabled_on_start and enable_service are supplied by the launch file.
     # Do not add a node-scoped ``enabled_on_start`` here: launch passes its
     # value through a wildcard (/**) parameter file, and a node-scoped entry

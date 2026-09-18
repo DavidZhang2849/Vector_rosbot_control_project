@@ -247,7 +247,7 @@ local_costmap:
       inflation_layer:
         plugin: nav2_costmap_2d::InflationLayer
         cost_scaling_factor: 3.0
-        inflation_radius: 0.6
+        inflation_radius: 0.55
       static_layer:
         plugin: nav2_costmap_2d::StaticLayer
         map_topic: /map
@@ -344,7 +344,7 @@ global_costmap:
       inflation_layer:
         plugin: nav2_costmap_2d::InflationLayer
         cost_scaling_factor: 3.0
-        inflation_radius: 0.6
+        inflation_radius: 0.55
       always_send_full_costmap: true
       footprint_padding: 0.05
       transform_tolerance: 0.3

@@ -50,7 +50,8 @@ python3 -m pip install --user numpy==1.24.4 opencv-python==4.10.0.84 \
 
 ```bash
 export VECTOR_YOLO_MODEL=/absolute/path/to/best.pt
-ros2 launch vector_rosbot_bringup waypoint_inspection.launch.py
+ros2 launch vector_rosbot_bringup waypoint_inspection.launch.py \
+  gz_world:=/absolute/path/to/world.sdf
 ```
 
 `yolo_tf_debug.yaml` 默认使用 0.35–1.80 m 有效深度、检测框几何尺寸、支撑环
