@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Check (and, if asked, nudge) map regions against the costmap inflation layer.
 
-The eight inspection waypoints live in ``vector_rosbot_mapping/config/regions.yaml``.
+The inspection waypoints live in ``vector_rosbot_mapping/config/regions.yaml``,
+which is also the navigation order: every verified region with ``navigate`` not
+false, in file order (``start`` carries ``navigate: false``).
 A waypoint that sits inside the inflation layer Nav2 builds from the saved
 occupancy map has no valid goal cell nearby, so NavFn can intermittently fail to
 plan and the sequential waypoint run stalls on that goal.  This tool re-checks
@@ -38,7 +40,7 @@ import argparse
 import math
 import re
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import yaml
 
@@ -49,24 +51,10 @@ DEFAULT_MAP_YAML = (
 DEFAULT_REGIONS = (
     PROJECT_ROOT / "vector_rosbot_mapping" / "config" / "regions.yaml"
 )
-NAVIGATION_CONFIG = (
-    PROJECT_ROOT / "vector_rosbot_navigation" / "config" / "navigation.yaml"
-)
 NAV2_PARAMS = (
     PROJECT_ROOT / "vector_rosbot_navigation" / "config" / "nav2_params.yaml"
 )
 INFLATION_FALLBACK = 0.55
-
-ROUTE_FALLBACK = [
-    "living_room_scantable_1.1",
-    "living_room_scantable_2.1",
-    "living_room_scantable_2.2",
-    "living_room_scantable_3.1",
-    "living_room_scantable_3.2",
-    "living_room_scantable_4.1",
-    "living_room_scantable_4.2",
-    "dining_table_approach",
-]
 
 
 def read_pgm(path: Path) -> Tuple[int, int, bytes]:
@@ -274,18 +262,15 @@ class OccupancyGrid:
                 row += step_row
 
 
-def load_route(path: Path) -> List[str]:
-    """Read the configured eight-waypoint route, falling back to the default."""
-    try:
-        config = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-        route = config["sequential_waypoint_navigator"]["ros__parameters"][
-            "route"
-        ]
-        if isinstance(route, list) and route:
-            return [str(name) for name in route]
-    except (OSError, KeyError, TypeError, yaml.YAMLError):
-        pass
-    return list(ROUTE_FALLBACK)
+def navigable_regions(regions: Dict[str, Any]) -> List[str]:
+    """Regions the navigator visits: verified, navigate not false, in file order."""
+    return [
+        name
+        for name, region in regions.items()
+        if isinstance(region, dict)
+        and bool(region.get("verified", False))
+        and bool(region.get("navigate", True))
+    ]
 
 
 def nearest_safe_cell(
@@ -348,12 +333,6 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--map", type=Path, default=DEFAULT_MAP_YAML)
     parser.add_argument("--regions", type=Path, default=DEFAULT_REGIONS)
     parser.add_argument(
-        "--navigation-config",
-        type=Path,
-        default=NAVIGATION_CONFIG,
-        help="file whose sequential_waypoint_navigator.route selects the names",
-    )
-    parser.add_argument(
         "--params-file",
         type=Path,
         default=NAV2_PARAMS,
@@ -372,7 +351,7 @@ def parse_args() -> argparse.Namespace:
         "--names",
         nargs="+",
         default=None,
-        help="explicit region names to check (default: configured route)",
+        help="explicit region names to check (default: navigable regions)",
     )
     parser.add_argument(
         "--all-regions",
@@ -425,7 +404,7 @@ def main() -> int:
     elif args.names:
         names = list(args.names)
     else:
-        names = load_route(args.navigation_config.expanduser())
+        names = navigable_regions(regions)
 
     print(
         f"map={map_yaml.name} {grid.width}x{grid.height}px "

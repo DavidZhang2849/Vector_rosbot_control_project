@@ -5,6 +5,11 @@ named_navigation_client:
     navigate_action: /navigate_to_pose
     # False prevents the example coordinates from moving a robot.
     allow_unverified_regions: false
+    recovery_max_retries: 3
+    recovery_spin_enabled: true
+    recovery_spin_action: /spin
+    recovery_spin_yaw: 3.141592653589793
+    recovery_spin_timeout: 20.0
 
 sequential_waypoint_navigator:
   ros__parameters:
@@ -13,12 +18,19 @@ sequential_waypoint_navigator:
     status_topic: /vector/navigation/sequence_status
     perception_enable_service: /vector/perception/set_enabled
     wait_seconds: 2.0
-    route:
-      - living_room_scantable_1.1
-      - living_room_scantable_2.1
-      - living_room_scantable_2.2
-      - living_room_scantable_3.1
-      - living_room_scantable_3.2
-      - living_room_scantable_4.1
-      - living_room_scantable_4.2
-      - dining_table_approach
+    # A failed NavigateToPose triggers a bounded in-place sensor sweep.  The
+    # same waypoint is then sent as a new goal, forcing a fresh global plan.
+    # maximum_goal_retries bounds only the startup race where Nav2 rejects a
+    # goal before bt_navigator is ACTIVE; recovery_max_retries bounds the
+    # rotation/replan cycles and is never consumed by those rejections.
+    maximum_goal_retries: 3
+    recovery_max_retries: 3
+    recovery_spin_enabled: true
+    recovery_spin_action: /spin
+    recovery_spin_yaw: 3.141592653589793
+    recovery_spin_timeout: 20.0
+    # Empty route = the sequential navigator visits every verified region in
+    # vector_rosbot_mapping/config/regions.yaml, in file order (start carries
+    # navigate: false and is skipped). A non-empty list restricts the run to
+    # that explicit subset.
+    route: []

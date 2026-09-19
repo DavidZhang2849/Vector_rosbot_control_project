@@ -77,6 +77,11 @@ manual_minimal_pick:
     navigate_action: /navigate_to_pose
     base_reposition_frame: map
     base_reposition_table_clearance: 0.50
+    # 若首选位姿仍超出机械臂可达范围，逐次靠近桌边；0.46 m 是不可突破的
+    # 安全下限（高于当前 0.40 m robot_radius + 0.05 m padding）。
+    base_reposition_min_table_clearance: 0.46
+    base_reposition_retry_step: 0.02
+    grasp_max_recovery_attempts: 3
     base_reposition_max_translation: 0.80
     base_reposition_translation_tolerance: 0.05
     base_reposition_yaw_tolerance: 0.08726646259971647
@@ -88,6 +93,10 @@ manual_minimal_pick:
     server_timeout: 10.0
     state_timeout: 5.0
     stage_timeout: 30.0
+    # 轨迹执行超时下限仍为 stage_timeout，但绝不短于该轨迹自身的规划时长乘以
+    # 该系数。velocity_scaling=0.10 时抬升+返回的规划时长可能超过 30 s，按
+    # stage_timeout 直接取消会把物体停在半空。
+    execution_timeout_scale: 2.0
     planning_attempts: 3
     planning_timeout: 5.0
     velocity_scaling: 0.10
@@ -117,6 +126,10 @@ manual_minimal_pick:
     lift_sample_step: 0.01
     lift_limit_margin_z: 0.01
     minimum_lift_distance: 0.05
+    # 可用抬升不足 5 cm 时，自动把本次要求降到解析模型给出的最大安全高度；
+    # 低于 1 cm 硬下限仍失败，不以重试名义绕过安全要求。
+    adaptive_grasp_recovery_enabled: true
+    minimum_safe_lift_distance: 0.01
     table_xy_tolerance: 0.03
     minimum_grasp_height_above_table: 0.025
     maximum_grasp_width: 0.14
@@ -144,10 +157,16 @@ manual_minimal_pick:
     gripper_position_stability_tolerance: 0.0002
     # 不能只依据 GripperCommand 的 stalled 标志。物体必须让实测位置至少比
     # 保持目标大 0.5 mm，并让 prismatic joint effort 持续达到 1 N，才算真正
-    # 施压。抬升/返回全程同样检查；接触消息丢失超过 0.35 s 立即中止轨迹。
+    # 施压。该判定只在闭合验证阶段执行：一旦验证通过并开始抬升，夹爪改为
+    # 周期性重发同一压力目标（见下），抬升/放回期间不再做任何夹持检测，也
+    # 不会因为检测结果中断轨迹。
     gripper_minimum_pressure_error: 0.0005
     gripper_minimum_holding_effort: 1.0
-    gripper_hold_contact_loss_timeout: 0.35
+    # 只要抓取验证通过并开始抬升，就按该周期重发压力目标（位置 + 最大 effort），
+    # 直到本次抓取完整结束。单条 GripperCommand 只是位置请求，控制器 stall 后
+    # 可能不再施加保持力矩，表现为抬升中夹爪自行松开、物体掉落。
+    gripper_pressure_hold_enabled: true
+    gripper_pressure_hold_period: 0.20
     # 真实抓取截面位于 end_effector/TCP 指尖处；该位置 q=0 的单侧内表面
     # 离中心约 42 mm。17.7 mm 是夹爪根部 STL 的全局最内侧点，不能用于指尖
     # 抓取换算。物体半径 r 的理论接触位置为 q=r-0.042；允许再搜索 6 mm，

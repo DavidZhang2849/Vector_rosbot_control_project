@@ -146,6 +146,14 @@ mesh 在运行时读取原始 COLLADA POSITION、单位、scale 和 SDF 局部�
 折叠全路径预规划，因而底盘到位但 expanded 与桌面碰撞时不会执行机械臂动作。
 `--plan-only` 不移动底盘，只验证当前位置的抓取规划。
 
+如果首选净距 `base_reposition_table_clearance` 的位姿超出机械臂可达范围，节点会
+按 `base_reposition_retry_step`（默认 `0.02 m`）最多尝试
+`grasp_max_recovery_attempts`（默认 3）次更靠近桌边的位姿，但绝不突破
+`base_reposition_min_table_clearance`（默认 `0.46 m`，仍高于机器人半径加
+padding）。每次失败都会记录是哪个净距位姿、因为什么原因被拒绝。注意更近的位姿
+必然需要更长的行驶距离，因此 `base_reposition_max_translation` 只在首选净距上
+检查：首选位姿一旦超出该上限，继续靠近只会更远。
+
 ### 顶抓姿态：40°~60° 侧上方接近
 
 顶抓**不**采用竖直下降，而是夹爪轴线与水平面成
@@ -216,6 +224,13 @@ ros2 run vector_rosbot_manipulation pick_object tomato_soup_can --plan-only
 超过 `lift_ceiling_z` 的最高可达位置，并额外保留 `0.01 m` 竖直安全余量，不会命令
 电机压在机械硬限位上。
 
+抬升要求同样分级处理：首选 `minimum_lift_distance`（默认 `0.05 m`）不可达时，
+`adaptive_grasp_recovery_enabled` 会把本次判定阈值降到解析模型给出的**实际最大
+安全高度**，并记录一条 `抬升高度优化` 日志；抬升轨迹本身仍走到该最大安全位姿。
+若可用高度连 `minimum_safe_lift_distance`（默认 `0.01 m`）都不到，则直接报
+`available lift ... below the hard safety minimum` 并安全返回，不会以“重试”名义
+放宽安全要求。
+
 ROSbot XL 的 `gripper_controller` 已启用 `allow_stalling`。执行抓取时，节点会在机械臂
 到达抓取位后临时把目标碰撞模型加入 MoveIt 场景，并以 `2 mm` 步长、每步至少
 `80 ms` 的节奏闭合。真实夹爪的 `dxl5` 还单独把
@@ -237,9 +252,25 @@ sensor，`vector_rosbot_simulation` 会加载 Contact system，并把结果桥�
 
 Gazebo 确认双侧实际接触后，再发送 `3 mm` 压紧行程；只有双侧接触保持至少 `1.2 s`、
 最近 `0.5 s` 的关节位置波动不超过 `0.2 mm`、实测位置仍比压力目标大至少 `0.5 mm`，
-且实测 prismatic joint effort 不低于 `1 N`，才开始抬升。该压力位置目标由
-`gripper_controller` 持续保持；抬升和返回期间仍实时检查双侧接触、位置误差和
-effort，失压超过 `0.35 s` 就取消运动，不会继续执行一次已经掉物的抓取。
+且实测 prismatic joint effort 不低于 `1 N`，才开始抬升。
+
+抓取验证通过并开始抬升后，夹持压力由 `gripper_pressure_hold_*` 保持：节点按
+`gripper_pressure_hold_period`（默认 `0.20 s`）把同一个已验证压力目标（位置 +
+`gripper_max_effort`）**持续重发**，直到本次抓取完整结束。单条 `GripperCommand` 只是
+位置请求，控制器一旦判定 `stalled` 或到达目标就可能不再施加保持力矩，表现为抬升中
+夹爪自行松开、物体掉落；周期重发使两指始终向中间压紧。压力保持可以关闭
+（`gripper_pressure_hold_enabled:=false`），但此时只剩最后一次闭合目标，抬升中失压
+风险回到原状。
+
+**抬升与放回期间不做任何夹持检测，也不允许中断。** 这一段轨迹一次提交后跑完，
+不再读接触、位置误差或 effort，因此不会因为瞬时失压取消运动。轨迹执行的等待上限
+也不再是固定的 `stage_timeout`：实际上限为 `max(stage_timeout, 轨迹规划时长 ×
+execution_timeout_scale)`（默认系数 `2.0`）。`velocity_scaling` 只有 `0.10`，
+抬升+返回的规划时长可能超过 30 s，按固定上限会在半空取消并停车。若轨迹执行本身
+失败（MoveIt 报错或超过该上限），节点**保持夹持压力和末端附着**并报错退出，绝不在
+空中张开夹爪丢件；此时也不会自动折叠（`_target_attached` 未清除），便于人工介入。
+只有在抓取验证失败、或抬升前的 `carry` 规划失败（此时仍在桌面高度）时才会松爪。
+松开前会先停止压力保持线程，避免重发与松开命令互相竞争。
 
 控制器的 `stalled` 会记录到日志，但不再作为压力证据；action 结果中的 `effort` 是
 请求上限，实际验证读取 `/joint_states` 的关节 effort。实机没有 Gazebo contact topic

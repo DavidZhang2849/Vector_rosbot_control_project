@@ -1,13 +1,17 @@
 """Navigate through verified named poses, dwelling between Nav2 goals.
 
-The eight-waypoint inspection keeps the RGB-D camera and the YOLO detector
+The nine-waypoint inspection keeps the RGB-D camera and the YOLO detector
 enabled for the whole run, so by default this node never touches the
 ``/vector/perception/set_enabled`` gate. Set ``manage_camera:=true`` to restore
 the old per-waypoint open/close behaviour.
+
+The navigation order comes from ``vector_rosbot_mapping/config/regions.yaml``:
+every region with ``verified: true`` and ``navigate`` not false is visited in
+file order. The ``route`` parameter may override that with an explicit subset.
 """
 
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import rclpy
 import yaml
@@ -15,8 +19,9 @@ from action_msgs.msg import GoalStatus
 from ament_index_python.packages import get_package_share_directory
 from lifecycle_msgs.msg import State
 from lifecycle_msgs.srv import GetState
-from nav2_msgs.action import NavigateToPose
+from nav2_msgs.action import NavigateToPose, Spin
 from rclpy.action import ActionClient
+from rclpy.duration import Duration
 from rclpy.node import Node
 from rclpy.parameter import Parameter
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
@@ -24,22 +29,18 @@ from std_msgs.msg import String
 from std_srvs.srv import SetBool
 
 
-DEFAULT_ROUTE = [
-    "living_room_scantable_1.1",
-    "living_room_scantable_2.1",
-    "living_room_scantable_2.2",
-    "living_room_scantable_3.1",
-    "living_room_scantable_3.2",
-    "living_room_scantable_4.1",
-    "living_room_scantable_4.2",
-    "dining_table_approach",
-]
-
-
 def load_verified_route(
-    path: Path, route: List[str]
+    path: Path, route: Optional[List[str]] = None
 ) -> Tuple[str, Dict[str, Dict[str, Any]]]:
-    """Load and validate the exact named route before any robot motion."""
+    """Load and validate the route before any robot motion.
+
+    An empty ``route`` makes the regions file the single source of truth: every
+    region with ``verified: true`` and ``navigate`` not false is visited in file
+    order.  ``start`` carries ``navigate: false`` so it stays a marker and is
+    never driven to, while setting ``verified: false`` temporarily disables a
+    pose.  A non-empty ``route`` is an explicit subset and is validated the same
+    way.
+    """
     try:
         data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
     except (OSError, yaml.YAMLError) as error:
@@ -51,10 +52,22 @@ def load_verified_route(
         raise ValueError("regions file has no frame_id")
     if not isinstance(regions, dict):
         raise ValueError("regions must be a mapping")
-    if not route:
-        raise ValueError("route must contain at least one region")
+    route = [str(name) for name in (route or [])]
     if len(route) != len(set(route)):
         raise ValueError("route contains duplicate region names")
+    if not route:
+        route = [
+            name
+            for name, region in regions.items()
+            if isinstance(region, dict)
+            and bool(region.get("verified", False))
+            and bool(region.get("navigate", True))
+        ]
+        if not route:
+            raise ValueError(
+                "regions file lists no navigable region "
+                "(needs verified: true and navigate not false)"
+            )
 
     selected: Dict[str, Dict[str, Any]] = {}
     for name in route:
@@ -98,6 +111,7 @@ class SequentialWaypointNavigator(Node):
     WAITING_FOR_NAV2 = "waiting_for_nav2"
     SENDING = "sending"
     NAVIGATING = "navigating"
+    RECOVERING = "recovering"
     ENABLING_CAMERA = "enabling_camera"
     DWELLING = "dwelling"
     DISABLING_CAMERA = "disabling_camera"
@@ -108,7 +122,7 @@ class SequentialWaypointNavigator(Node):
         super().__init__("sequential_waypoint_navigator", **kwargs)
 
         self.declare_parameter("regions_file", "")
-        self.declare_parameter("route", DEFAULT_ROUTE)
+        self.declare_parameter("route", [])
         self.declare_parameter("wait_seconds", 2.0)
         self.declare_parameter("navigate_action", "/navigate_to_pose")
         self.declare_parameter(
@@ -124,6 +138,14 @@ class SequentialWaypointNavigator(Node):
         # the first goal while Nav2 is still configuring gets it rejected.
         self.declare_parameter("nav2_state_service", "/bt_navigator/get_state")
         self.declare_parameter("maximum_goal_retries", 5)
+        # A failed NavigateToPose result runs at most this many clearing
+        # rotations; rejection retries while Nav2 activates are counted
+        # separately so they cannot silently consume the rotation budget.
+        self.declare_parameter("recovery_max_retries", 3)
+        self.declare_parameter("recovery_spin_enabled", True)
+        self.declare_parameter("recovery_spin_action", "/spin")
+        self.declare_parameter("recovery_spin_yaw", 3.141592653589793)
+        self.declare_parameter("recovery_spin_timeout", 20.0)
 
         configured_path = str(self.get_parameter("regions_file").value)
         if configured_path:
@@ -135,13 +157,27 @@ class SequentialWaypointNavigator(Node):
                 / "regions.yaml"
             )
 
-        self.route = [str(name) for name in self.get_parameter("route").value]
+        configured_route = [
+            str(name) for name in self.get_parameter("route").value
+        ]
         self.wait_seconds = nonnegative_wait_seconds(
             self.get_parameter("wait_seconds").value
         )
         self.manage_camera = bool(self.get_parameter("manage_camera").value)
         self.maximum_goal_retries = max(
             0, int(self.get_parameter("maximum_goal_retries").value)
+        )
+        self.recovery_max_retries = max(
+            0, int(self.get_parameter("recovery_max_retries").value)
+        )
+        self.recovery_spin_enabled = bool(
+            self.get_parameter("recovery_spin_enabled").value
+        )
+        self.recovery_spin_yaw = abs(
+            float(self.get_parameter("recovery_spin_yaw").value)
+        )
+        self.recovery_spin_timeout = max(
+            0.1, float(self.get_parameter("recovery_spin_timeout").value)
         )
         status_qos = QoSProfile(
             depth=1,
@@ -156,6 +192,10 @@ class SequentialWaypointNavigator(Node):
             NavigateToPose,
             str(self.get_parameter("navigate_action").value),
         )
+        self.recovery_spin_action = str(
+            self.get_parameter("recovery_spin_action").value
+        )
+        self.spin_client = ActionClient(self, Spin, self.recovery_spin_action)
         self.perception_client = self.create_client(
             SetBool,
             str(self.get_parameter("perception_enable_service").value),
@@ -169,22 +209,30 @@ class SequentialWaypointNavigator(Node):
         self.active_goal = None
         self.arrived_at = None
         self.frame_id = ""
+        self.route: List[str] = []
         self.regions: Dict[str, Dict[str, Any]] = {}
         self.goal_retries = 0
+        self.recovery_attempts = 0
+        self.recovery_goal = None
+        self._last_navigation_failure = ""
         self._nav2_active = False
         self._nav2_state_pending = False
 
         try:
             self.frame_id, self.regions = load_verified_route(
-                regions_path, self.route
+                regions_path, configured_route
             )
         except ValueError as error:
             self.state = self.ERROR
             self.get_logger().error(str(error))
             self._publish_status("error", str(error))
         else:
+            # The loaded mapping preserves the resolved order, so it becomes the
+            # navigation sequence whether it came from the file or an override.
+            self.route = list(self.regions)
             self.get_logger().info(
-                "Verified Nav2 route: " + " -> ".join(self.route)
+                f"Verified Nav2 route ({len(self.route)}): "
+                + " -> ".join(self.route)
             )
             self._publish_status("ready", self.route[0])
 
@@ -298,8 +346,10 @@ class SequentialWaypointNavigator(Node):
             )
             return
 
-        self.goal_retries = 0
         self.active_goal = goal_handle
+        # The rejection retry is only a startup race; a freshly accepted goal
+        # starts from a clean slate.
+        self.goal_retries = 0
         self.state = self.NAVIGATING
         result_future = goal_handle.get_result_async()
         result_future.add_done_callback(self._result)
@@ -313,12 +363,19 @@ class SequentialWaypointNavigator(Node):
             return
 
         self.active_goal = None
+        if wrapped_result.status == GoalStatus.STATUS_CANCELED:
+            # A cancelled goal is a deliberate stop, not a blocked path, so a
+            # clearing rotation would fight whoever cancelled it.
+            self._fail(f"Navigation to '{name}' was cancelled.")
+            return
         if wrapped_result.status != GoalStatus.STATUS_SUCCEEDED:
-            self._fail(
+            self._start_recovery(
                 f"Navigation to '{name}' ended with status {wrapped_result.status}."
             )
             return
 
+        self.goal_retries = 0
+        self.recovery_attempts = 0
         self._publish_status("arrived", name)
         if self.manage_camera:
             self.state = self.ENABLING_CAMERA
@@ -334,6 +391,90 @@ class SequentialWaypointNavigator(Node):
                 f"Observing for {self.wait_seconds:.1f} s."
             )
 
+    def _start_recovery(self, detail: str) -> None:
+        """Rotate in place, then resend the waypoint so Nav2 replans it."""
+
+        name = self.route[self.current_index]
+        self.active_goal = None
+        self._last_navigation_failure = detail
+        if self.recovery_attempts >= self.recovery_max_retries:
+            self._fail(
+                f"{detail} Recovery exhausted after {self.recovery_attempts} "
+                "rotation/replan attempts."
+            )
+            return
+        if not self.recovery_spin_enabled:
+            self._fail(detail)
+            return
+        if self.recovery_spin_yaw <= 0.0:
+            self._fail("recovery_spin_yaw must be positive")
+            return
+        if not self.spin_client.wait_for_server(timeout_sec=2.0):
+            self._fail(
+                f"{detail} Nav2 {self.recovery_spin_action} recovery server "
+                "is unavailable."
+            )
+            return
+
+        self.recovery_attempts += 1
+        # Alternate direction so repeated recoveries do not keep sweeping the
+        # same blocked side. A fresh NavigateToPose goal after the turn forces
+        # the planner to build a new global path and controller trajectory.
+        direction = 1.0 if self.recovery_attempts % 2 else -1.0
+        goal = Spin.Goal()
+        goal.target_yaw = direction * self.recovery_spin_yaw
+        goal.time_allowance = Duration(
+            seconds=self.recovery_spin_timeout
+        ).to_msg()
+        self.state = self.RECOVERING
+        self.get_logger().warning(
+            f"{detail} Starting obstacle-clearing rotation "
+            f"{self.recovery_attempts}/{self.recovery_max_retries} "
+            f"({goal.target_yaw:.2f} rad), then replanning '{name}'."
+        )
+        self._publish_status(
+            "recovering",
+            f"{name}:rotation {self.recovery_attempts}/{self.recovery_max_retries}",
+        )
+        future = self.spin_client.send_goal_async(goal)
+        future.add_done_callback(self._recovery_goal_response)
+
+    def _recovery_goal_response(self, future) -> None:
+        name = self.route[self.current_index]
+        try:
+            handle = future.result()
+        except Exception as error:
+            self._fail(f"Could not start rotation recovery for '{name}': {error}")
+            return
+        if not handle.accepted:
+            self._fail(f"Nav2 rejected rotation recovery for '{name}'.")
+            return
+        self.recovery_goal = handle
+        result_future = handle.get_result_async()
+        result_future.add_done_callback(self._recovery_result)
+
+    def _recovery_result(self, future) -> None:
+        name = self.route[self.current_index]
+        try:
+            wrapped_result = future.result()
+        except Exception as error:
+            self.recovery_goal = None
+            self._fail(f"Rotation recovery for '{name}' failed: {error}")
+            return
+        self.recovery_goal = None
+        if wrapped_result.status != GoalStatus.STATUS_SUCCEEDED:
+            self._fail(
+                f"Rotation recovery for '{name}' ended with status "
+                f"{wrapped_result.status}; original failure: "
+                f"{self._last_navigation_failure}"
+            )
+            return
+        self.get_logger().info(
+            f"Obstacle-clearing rotation complete; requesting a fresh path to '{name}'."
+        )
+        self._publish_status("retrying", name)
+        self._send_current_goal()
+
     def _advance(self) -> None:
         name = self.route[self.current_index]
         # Mark the exact end of this waypoint's dwell period. The scoring node
@@ -347,6 +488,8 @@ class SequentialWaypointNavigator(Node):
             self.get_logger().info("All route waypoints completed.")
             self._publish_status("complete", name)
         else:
+            self.goal_retries = 0
+            self.recovery_attempts = 0
             self._send_current_goal()
 
     def _set_camera(self, enabled: bool, callback) -> None:
@@ -398,6 +541,7 @@ class SequentialWaypointNavigator(Node):
             self.DISABLING_CAMERA,
         )
         self.active_goal = None
+        self.recovery_goal = None
         self.state = self.ERROR
         if (
             self.manage_camera
