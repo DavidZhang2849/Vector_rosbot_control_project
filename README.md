@@ -87,6 +87,10 @@ ros2 run vector_rosbot_manipulation pick_object apple
 ros2 run vector_rosbot_manipulation pick_object apple --plan-only
 ```
 
+```bash
+ros2 run vector_rosbot_manipulation recover_to_dining_table
+```
+
 运行时可检查：
 
 ```bash
