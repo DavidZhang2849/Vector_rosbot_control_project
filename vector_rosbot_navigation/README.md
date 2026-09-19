@@ -68,7 +68,7 @@ ros2 launch vector_rosbot_navigation navigation.launch.py \
 | `rviz_config` | 本包 `rviz/navigation.rviz` | RViz 配置路径 |
 | `start_velocity_limiter` | `true` | 已由其他入口启动限速节点时设 `false` |
 | `start_named_client` | `true` | 保留原有房间名导航接口，可独立关闭 |
-| `start_waypoint_sequence` | `false` | 显式启用八个目标点的自动顺序导航 |
+| `start_waypoint_sequence` | `false` | 显式启用全部巡检航点的自动顺序导航 |
 
 仿真要求提供 `/scan`（LaserScan）、`/odometry/wheels`（Odometry）和 `odom → base_link → 激光坐标系` 的 TF。`wheel_odometry_tf` 从轮速里程计发布仿真所需 TF，并隔离全零 IMU 导致的无效厂商 EKF TF。`/robot_description` 用于 RViz 模型显示。AMCL 使用 `base_link` 和麦克纳姆底盘对应的 `OmniMotionModel`；基础导航只使用前进/转向，匹配现有限速器的横向速度上限 0。
 
@@ -156,6 +156,13 @@ ros2 bag record -o /tmp/vector_nav_check \
 
 地图由 `map_server` 读取 `example_map.yaml`；`named_navigation_client` 另行读取 `config/regions.yaml`，把房间名转换成 `NavigateToPose` goal。RViz 点选目标不需要修改 regions。房间名接口拒绝 `verified: false` 的区域。
 
+该入口同样带失败重试：目标失败或被 Nav2 拒绝时，先执行一次
+`/spin` 清障（`recovery_spin_enabled`、`recovery_spin_yaw`、
+`recovery_spin_timeout`），再提交新目标触发重新规划，最多
+`recovery_max_retries` 次；期间依次发布 `recovering:<房间名>`、`started:<房间名>`
+和最终结果。取消服务 `/vector/navigation/cancel` 优先于恢复：被取消的导航不会
+再触发旋转或重试。
+
 ```bash
 ros2 topic pub --once /vector/navigation/request_region std_msgs/msg/String \
   "{data: living_room_scan}"
@@ -163,18 +170,50 @@ ros2 topic pub --once /vector/navigation/request_region std_msgs/msg/String \
 
 仅运行原有客户端时使用 `start_nav2:=false`。该模式不会启动 AMCL、Nav2、RViz 或限速器。
 
-## 八点顺序导航
+## 九点顺序导航
 
-`sequential_waypoint_navigator` 按 `config/navigation.yaml` 中的 `route` 顺序，
-逐个向 Nav2 的 `/navigate_to_pose` action 发送 `regions.yaml` 中的位姿。当前
+`sequential_waypoint_navigator` 直接以 `vector_rosbot_mapping/config/regions.yaml`
+为准：按文件顺序逐个向 Nav2 的 `/navigate_to_pose` action 发送所有
+`verified: true` 且 `navigate != false` 的区域（`start` 是 `(0,0,0)` 起点标记，
+`navigate: false`，不参与巡检）。`config/navigation.yaml` 的 `route` 留空即导航
+全部区域；填显式列表则只跑该子集。当前
 `manage_camera` 默认为 `false`，因此目标成功后按 `wait_seconds` 等待；当前配置为
-2.0 秒，随后发送下一个目标，不执行其他到点操作。导航失败时停止序列，不会跳过
-失败点。
+2.0 秒，随后发送下一个目标，不执行其他到点操作。
+
+同一位置的多朝向用 `extra_orientations` 表示（见
+`vector_rosbot_mapping/README.md`）。到达并停留 `wait_seconds` 后，节点用同一个
+Nav2 `/spin` 服务器原地转到每个额外朝向：先用 TF 的 `map → base_link` 求当前 yaw，
+再以增量转到该绝对朝向，因此不会依赖“同位置再发一个 NavigateToPose”。每个朝向同样
+停留 `wait_seconds`，期间发布 `sweeping:<航点名>:heading <n>/<m>`，且每个朝向各发
+一次 `observation_complete:<航点名>`；全部结束后才发下一个目标。单个旋转的超时由
+`sweep_spin_timeout` 控制。
+
+导航失败时不会立即结束巡检：先调用 Nav2 `behavior_server` 的 `/spin`
+（`recovery_spin_action`）原地旋转清障，成功后把**同一个**航点作为新目标重新提交，
+强制全局重新规划。旋转方向逐次交替（+yaw / −yaw），次数由
+`recovery_max_retries` 限制（默认 `1`，即每个航点只做一次旋转清障）。
+
+若清障后重新提交的目标**仍然**失败（或清障旋转本身失败），该航点会被**跳过**，
+序列继续规划下一个航点，并以同样的方式继续往后，直到某个航点能成功规划并到达；
+`skip_unreachable_waypoints:=false` 可恢复“失败即停在 `error`”的旧行为。跳过的
+航点只发布 `skipped:<航点名>`，**不会**发布 `observation_complete:<航点名>`——
+它从未被到达和观察，评分节点不应在未访问的位姿冻结快照。
+
+被跳过的航点会记录在日志和终态里：如果路线走完但跳过了若干航点，仍发布
+`complete`（首个字段不变，`answer_trigger` 据此释放答案），并额外用 warning 列出
+被跳过的航点；如果**所有**航点都无法到达，则发布 `error`，不会谎报完成。注意若
+评分冻结航点（默认 `living_room_scantable_4.2`）本身被跳过，`score_objects` 会按
+既有逻辑报“导航已结束但没有收到观察结束状态”并以退出码 4 结束。
+
+只有 `STATUS_ABORTED` 等真实失败才触发恢复，被取消的目标直接报错，避免恢复动作对抗
+取消指令。启动阶段 Nav2 尚未 `active` 而拒绝目标是另一类重试，由
+`maximum_goal_retries` 单独计数，不会消耗旋转预算；`/spin` 服务器完全不可用属于
+恢复链路故障而非航点不可达，仍然直接报 `error`，不会把整条路线逐个跳过。
 
 每个航点的等待结束时会在 `/vector/navigation/sequence_status` 发布
 `observation_complete:<航点名>`。自动评分默认使用
-`observation_complete:living_room_scantable_4.2` 冻结物品坐标；这是当前八点路线
-中的第七个巡检航点。
+`observation_complete:living_room_scantable_4.2` 冻结物品坐标；这是当前九点路线
+中的第八个巡检航点。
 
 为防止普通导航启动时机器人意外运动，此功能默认关闭。确认仿真和定位已经就绪后
 显式启动：
@@ -190,9 +229,11 @@ ros2 launch vector_rosbot_navigation navigation.launch.py \
 ros2 topic echo /vector/navigation/sequence_status
 ```
 
-状态依次为 `ready`、`started`、`arrived`，完成全部八点后为 `complete`。
-仅当显式设置 `manage_camera:=true` 时，到点期间才会发布 `camera_on` 和
-`camera_off`。完整仿真、视觉和导航可用
+状态依次为 `ready`、`started`、`arrived`，失败重试期间还会出现
+`recovering:<航点名>:rotation <n>/<上限>` 和 `retrying:<航点名>`，航点被放弃时出现
+`skipped:<航点名>`，走完全部航点后为 `complete`（跳过若干航点时同样为 `complete`），
+所有航点都无法到达时为 `error`。仅当显式设置 `manage_camera:=true` 时，到点期间
+才会发布 `camera_on` 和 `camera_off`。完整仿真、视觉和导航可用
 统一入口启动：
 
 ```bash

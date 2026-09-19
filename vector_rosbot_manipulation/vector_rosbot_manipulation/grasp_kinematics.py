@@ -21,6 +21,15 @@ class GraspKinematicsError(ValueError):
     """Raised when a requested grasp pose is outside the arm workspace."""
 
 
+class ArmReachError(GraspKinematicsError):
+    """The target cannot be reached from the current base pose.
+
+    Separated from the other kinematics errors because it is the one failure a
+    base re-approach can actually repair: a nearer or better aligned docking
+    pose puts the target back inside the workspace.
+    """
+
+
 @dataclass(frozen=True)
 class JointSolution:
     joint1: float
@@ -134,7 +143,7 @@ class ArmGeometry:
             - forearm * forearm
         ) / (2.0 * upper * forearm)
         if cosine < -1.0 - 1e-9 or cosine > 1.0 + 1e-9:
-            raise GraspKinematicsError(f"target is outside {context} arm reach")
+            raise ArmReachError(f"target is outside {context} arm reach")
         cosine = max(-1.0, min(1.0, cosine))
 
         candidates: list[JointSolution] = []
@@ -158,7 +167,7 @@ class ArmGeometry:
             candidates.append(candidate)
 
         if not candidates:
-            raise GraspKinematicsError(
+            raise ArmReachError(
                 f"{context} pose has no solution inside the configured joint limits"
             )
         reference = tuple(seed) if seed is not None else (0.0, -1.0, 0.7, 0.3)

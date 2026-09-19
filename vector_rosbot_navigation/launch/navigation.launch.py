@@ -132,8 +132,9 @@ def generate_launch_description() -> LaunchDescription:
                 "start_waypoint_sequence",
                 default_value="false",
                 description=(
-                    "Automatically navigate through the eight configured "
-                    "waypoints, waiting for the configured recognition period after each "
+                    "Automatically navigate through every region listed in "
+                    "regions.yaml (verified, navigate != false), waiting for the "
+                    "configured recognition period after each "
                     "successful arrival before continuing."
                 ),
             ),

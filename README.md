@@ -2,7 +2,7 @@
 
 这是 Vector 队用于 2026 东南大学 RoboCup@Home 校赛的 ROS 2 中央仓库。它只保存团队自研的上层代码；ROSbot、OpenMANIPULATOR-X、Gazebo 等厂商代码通过 `dependencies.repos` 管理，不复制进本仓库。
 
-当前版本已接入 DWB 实时避障导航、八航点 RGB-D YOLO 三维识别、自动评分 JSON
+当前版本已接入 DWB 实时避障导航、九航点 RGB-D YOLO 三维识别、自动评分 JSON
 和指定物品机械臂抓取。相机与 YOLO 在巡检期间全程开启；各阶段由操作员按下述
 四条 ROS 2 命令依次启动。
 
@@ -33,7 +33,7 @@ ros2 launch vector_rosbot_bringup waypoint_inspection.launch.py \
 - `model_path:=/absolute/best.pt`：覆盖默认 YOLO 权重。
 - `odom_source:=wheels odom_topic:=/odometry/wheels`：改用轮式里程计。
 
-### 2. 启动八航点巡检
+### 2. 启动九航点巡检
 
 等待 Nav2 就绪后，在第二个终端执行；仿真时间已作为该可执行程序的默认值：
 
@@ -53,7 +53,7 @@ ros2 run vector_rosbot_navigation sequential_waypoint_navigator
 ros2 run vector_rosbot_scoring score_objects apple,bowl,coke_can
 ```
 
-该命令会把目标类别下发给计数器，并保留巡检过程中已经观察到的目标。默认在第七
+该命令会把目标类别下发给计数器，并保留巡检过程中已经观察到的目标。默认在第八
 个巡检航点 `living_room_scantable_4.2` 的 2 秒观察结束时冻结稳定目标坐标，立即
 写入 `scoring_output/submissions/1_answer.json` 并调用官方评分器。冻结后产生的
 视觉结果不会再进入本次 JSON。评分命令必须在该冻结时刻之前启动；若到整段导航
@@ -85,6 +85,10 @@ ros2 run vector_rosbot_manipulation pick_object apple
 
 ```bash
 ros2 run vector_rosbot_manipulation pick_object apple --plan-only
+```
+
+```bash
+ros2 run vector_rosbot_manipulation recover_to_dining_table
 ```
 
 运行时可检查：

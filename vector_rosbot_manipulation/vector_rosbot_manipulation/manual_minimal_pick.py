@@ -10,7 +10,7 @@ import re
 import statistics
 import threading
 import time
-from typing import Sequence
+from typing import Callable, Sequence
 
 from action_msgs.msg import GoalStatus
 from control_msgs.action import GripperCommand
@@ -43,6 +43,7 @@ from vector_rosbot_interfaces.msg import DetectedObjectArray
 
 from vector_rosbot_manipulation.grasp_kinematics import (
     ArmGeometry,
+    ArmReachError,
     GraspKinematicsError,
     JointSolution,
     error_code_names,
@@ -60,6 +61,14 @@ from vector_rosbot_manipulation.planning_scene import MinimalPlanningScene
 
 class PlanningFailure(RuntimeError):
     """The request is invalid or MoveIt cannot produce the complete plan."""
+
+
+class InsufficientLiftFailure(PlanningFailure):
+    """The arm cannot provide the configured vertical lift clearance."""
+
+
+class ReachabilityFailure(PlanningFailure):
+    """A grasp pose is outside the usable arm workspace."""
 
 
 class ExecutionFailure(RuntimeError):
@@ -104,6 +113,21 @@ class BaseApproachPose:
 
 
 @dataclass(frozen=True)
+class GraspPlan:
+    """Everything planned for one grasp cycle at the current base pose."""
+
+    mode: str
+    grasp: tuple[float, float, float]
+    planned_grasp: tuple[float, float, float]
+    approach: tuple[JointSolution, ...]
+    expand_plans: list[PlannedSegment]
+    approach_plans: list[PlannedSegment]
+    carry: tuple[JointSolution, ...]
+    fold_plans: list[PlannedSegment]
+    lift_z: float
+
+
+@dataclass(frozen=True)
 class GripperMotionResult:
     """Controller result retained for guarded-grasp verification."""
 
@@ -111,6 +135,59 @@ class GripperMotionResult:
     effort: float
     stalled: bool
     reached_goal: bool
+
+
+def base_clearance_candidates(
+    preferred: float,
+    minimum: float,
+    retry_step: float,
+    maximum_retries: int,
+) -> list[float]:
+    """Return bounded, progressively closer table clearances for reach retry."""
+
+    if preferred <= 0.0 or minimum <= 0.0:
+        raise ValueError("base clearances must be positive")
+    if minimum > preferred:
+        raise ValueError("minimum base clearance cannot exceed preferred clearance")
+    if retry_step <= 0.0:
+        raise ValueError("base reposition retry step must be positive")
+    if maximum_retries < 0:
+        raise ValueError("maximum grasp recovery attempts must be non-negative")
+    values = [preferred]
+    for retry in range(1, maximum_retries + 1):
+        candidate = max(minimum, preferred - retry * retry_step)
+        if not math.isclose(candidate, values[-1], abs_tol=1e-9):
+            values.append(candidate)
+        if math.isclose(candidate, minimum, abs_tol=1e-9):
+            break
+    return values
+
+
+def effective_lift_requirement(
+    configured: float,
+    available: float,
+    minimum_safe: float,
+    adaptive_recovery_enabled: bool,
+) -> float:
+    """Select a safe lift threshold, lowering it only to real arm capacity."""
+
+    if configured <= 0.0 or minimum_safe <= 0.0:
+        raise ValueError("lift requirements must be positive")
+    if minimum_safe > configured:
+        raise ValueError("minimum safe lift cannot exceed configured lift")
+    if available + 1e-6 < minimum_safe:
+        raise InsufficientLiftFailure(
+            f"available lift {available:.4f} m is below the hard safety minimum "
+            f"{minimum_safe:.3f} m"
+        )
+    if available + 1e-6 < configured:
+        if not adaptive_recovery_enabled:
+            raise InsufficientLiftFailure(
+                f"available lift {available:.4f} m is below the required "
+                f"{configured:.3f} m"
+            )
+        return available
+    return configured
 
 
 def contacting_target_fingers(
@@ -247,6 +324,142 @@ def model_gripper_pressure_target(
             observed_contact_position - pressure_travel,
         ),
     )
+
+
+class GripperPressureHold:
+    """Re-assert the verified squeeze until the grasp cycle ends.
+
+    A single ``GripperCommand`` is only a position request: once the controller
+    reports the goal reached or stalled, nothing keeps re-applying the holding
+    effort, so the fingers can relax during a long lift and the object drops.
+    This helper re-sends the verified pressure target at a fixed period for as
+    long as the cycle runs, and never stops on its own before ``stop``.
+    """
+
+    def __init__(
+        self,
+        position: float,
+        max_effort: float,
+        period: float,
+        send: Callable[[float, float], None],
+        on_error: Callable[[Exception], None] | None = None,
+    ) -> None:
+        if not math.isfinite(position) or not math.isfinite(max_effort):
+            raise ValueError("pressure hold target must be finite")
+        if max_effort <= 0.0:
+            raise ValueError("pressure hold effort must be positive")
+        if period <= 0.0:
+            raise ValueError("pressure hold period must be positive")
+        self.position = float(position)
+        self.max_effort = float(max_effort)
+        self.period = float(period)
+        self.resends = 0
+        self.failures = 0
+        self._send = send
+        self._on_error = on_error
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        if self._thread is not None:
+            return
+        self._stop.clear()
+        self._thread = threading.Thread(
+            target=self._run, name="gripper-pressure-hold", daemon=True
+        )
+        self._thread.start()
+
+    def stop(self) -> bool:
+        """Stop re-sending; return False if the worker outlived the join."""
+
+        self._stop.set()
+        thread = self._thread
+        self._thread = None
+        if thread is None:
+            return True
+        thread.join(timeout=max(2.0, self.period * 4.0))
+        return not thread.is_alive()
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            try:
+                self._send(self.position, self.max_effort)
+            except Exception as error:  # noqa: BLE001 - keep squeezing regardless
+                self.failures += 1
+                callback = self._on_error
+                if callback is not None:
+                    try:
+                        callback(error)
+                    except Exception:  # noqa: BLE001 - reporting must not stop the hold
+                        pass
+            else:
+                self.resends += 1
+            if self._stop.is_set():
+                return
+            self._stop.wait(self.period)
+
+
+def planned_trajectory_seconds(trajectory) -> float:
+    """Return the planned duration of a MoveIt trajectory in seconds."""
+
+    points = trajectory.joint_trajectory.points
+    if not points:
+        return 0.0
+    duration = points[-1].time_from_start
+    return max(
+        0.0, float(duration.sec) + float(duration.nanosec) * 1e-9
+    )
+
+
+def execution_timeout(
+    stage_timeout: float, planned_seconds: float, scale: float
+) -> float:
+    """Bound a trajectory execution without cancelling slow planned motion.
+
+    The arm runs at 10 % velocity scaling, so a lift-and-return trajectory can
+    legitimately be planned longer than ``stage_timeout``.  Cancelling such a
+    goal halfway would drop the object, so the deadline is never shorter than
+    the trajectory's own planned duration scaled by a safety factor.
+    """
+
+    if scale < 1.0:
+        raise ValueError("execution timeout scale must be at least 1.0")
+    return max(float(stage_timeout), float(planned_seconds) * float(scale))
+
+
+def reach_or_planning_failure(error: GraspKinematicsError) -> PlanningFailure:
+    """Classify a kinematics failure for the base re-approach recovery.
+
+    Only a genuine reach shortfall can be repaired by backing off and docking
+    again; an invalid step size or an unusable object model must stay a plain
+    planning failure so it is reported instead of driving the base around.
+    """
+
+    if isinstance(error, ArmReachError):
+        return ReachabilityFailure(str(error))
+    return PlanningFailure(str(error))
+
+
+def waypoint_goal(
+    frame_id: str, position: Sequence[float], orientation: Sequence[float]
+) -> NavigateToPose.Goal:
+    """Build the NavigateToPose goal for one recorded waypoint pose.
+
+    The exact recorded orientation is used, so a recovered pose matches what
+    the waypoint route would have commanded.
+    """
+
+    goal = NavigateToPose.Goal()
+    goal.pose = PoseStamped()
+    goal.pose.header.frame_id = frame_id
+    goal.pose.pose.position.x = float(position[0])
+    goal.pose.pose.position.y = float(position[1])
+    goal.pose.pose.position.z = float(position[2])
+    goal.pose.pose.orientation.x = float(orientation[0])
+    goal.pose.pose.orientation.y = float(orientation[1])
+    goal.pose.pose.orientation.z = float(orientation[2])
+    goal.pose.pose.orientation.w = float(orientation[3])
+    return goal
 
 
 def gazebo_collision_matches_model(collision_name: str, model_name: str) -> bool:
@@ -527,8 +740,7 @@ class ManualMinimalPick(Node):
         }
         self._gazebo_target_model_name: str | None = None
         self._gripper_hold_position: float | None = None
-        self._gripper_hold_last_valid_at = 0.0
-        self._gripper_hold_loss_announced = False
+        self._gripper_pressure_hold: GripperPressureHold | None = None
         self._odom_speed: tuple[float, float, float] | None = None
         self._odom_received_at = 0.0
         self._detection_condition = threading.Condition()
@@ -613,10 +825,29 @@ class ManualMinimalPick(Node):
             "navigate_action": "/navigate_to_pose",
             "base_reposition_frame": "map",
             "base_reposition_table_clearance": 0.50,
+            # If the preferred pose is outside arm reach, retry a few closer
+            # poses but never cross the independently configured safe floor.
+            "base_reposition_min_table_clearance": 0.46,
+            "base_reposition_retry_step": 0.02,
+            "grasp_max_recovery_attempts": 3,
+            # The docked pose can still leave the refreshed target out of the
+            # arm workspace ("outside horizontal arm reach").  Each recovery
+            # backs straight off this far, then approaches the object again
+            # with the next closer clearance, until the grasp plans.
+            "grasp_reach_recovery_attempts": 2,
+            "grasp_reach_backoff_distance": 0.15,
             "base_reposition_max_translation": 0.80,
             "base_reposition_translation_tolerance": 0.05,
             "base_reposition_yaw_tolerance": math.radians(5.0),
+            # 20 deg off the base axis.  A smaller oblique view is handled by
+            # joint1 and must not cost a base move; beyond this the catalogue's
+            # front-surface assumption and the table-edge clearance degrade, so
+            # the aligning secondary positioning runs before the first plan.
+            "base_reposition_align_yaw_threshold": math.radians(20.0),
             "base_reposition_timeout": 60.0,
+            # Manual recovery drives back to a recorded waypoint, which can be
+            # farther away than a local docking pose.
+            "recovery_navigate_timeout": 120.0,
             "require_base_stopped": True,
             "base_stop_linear_tolerance": 0.01,
             "base_stop_angular_tolerance": 0.02,
@@ -665,6 +896,11 @@ class ManualMinimalPick(Node):
             "lift_sample_step": 0.01,
             "lift_limit_margin_z": 0.01,
             "minimum_lift_distance": 0.05,
+            # A kinematically valid lift below the preferred distance may be
+            # accepted down to this hard floor.  The trajectory still rises to
+            # the maximum safe pose; only the rejection threshold is adapted.
+            "adaptive_grasp_recovery_enabled": True,
+            "minimum_safe_lift_distance": 0.01,
             "table_xy_tolerance": 0.03,
             "minimum_grasp_height_above_table": 0.025,
             "maximum_grasp_width": 0.14,
@@ -698,8 +934,16 @@ class ManualMinimalPick(Node):
             # field is only the requested maximum and is not used as evidence.
             "gripper_minimum_pressure_error": 0.0005,
             "gripper_minimum_holding_effort": 1.0,
-            # During lift/return, tolerate only short contact-message gaps.
-            "gripper_hold_contact_loss_timeout": 0.35,
+            # Verified squeeze is re-commanded for the whole lift/return cycle.
+            # A GripperCommand only requests a position; without this hold the
+            # controller can stop applying effort mid-carry and drop the load.
+            "gripper_pressure_hold_enabled": True,
+            "gripper_pressure_hold_period": 0.20,
+            # Trajectory execution is bounded by stage_timeout, but never by
+            # less than the planned duration times this factor: at 10 %
+            # velocity scaling a lift/return plan can take longer than the
+            # stage timeout and must still be allowed to finish.
+            "execution_timeout_scale": 2.0,
             # At the actual end_effector/TCP cross-section, the doubled
             # fingers' inner pads are approximately centred on their joints.
             # The q=0 half-gap is therefore the 42 mm joint-origin offset.
@@ -1051,7 +1295,7 @@ class ManualMinimalPick(Node):
                     candidate_target, resolved, expanded.values
                 )
         except PlanningFailure as error:
-            raise PlanningFailure(
+            raise ReachabilityFailure(
                 "the closest safe base pose on the current table side cannot "
                 f"reach {resolved.canonical_name}: base-to-object distance "
                 f"{approach.object_distance:.3f} m with table clearance "
@@ -1091,28 +1335,35 @@ class ManualMinimalPick(Node):
         goal.pose.pose.position.y = approach.y
         goal.pose.pose.orientation.z = math.sin(approach.yaw / 2.0)
         goal.pose.pose.orientation.w = math.cos(approach.yaw / 2.0)
-        timeout = float(self.get_parameter("base_reposition_timeout").value)
+        self._execute_navigation_goal(goal, "base reposition", "base_reposition_timeout")
+
+    def _execute_navigation_goal(
+        self, goal: NavigateToPose.Goal, context: str, timeout_parameter: str
+    ) -> None:
+        """Send one NavigateToPose goal and require a successful result."""
+
+        timeout = float(self.get_parameter(timeout_parameter).value)
         if timeout <= 0.0:
-            raise PlanningFailure("base_reposition_timeout must be positive")
+            raise PlanningFailure(f"{timeout_parameter} must be positive")
         try:
             handle = self._wait_future(
                 self.navigate_client.send_goal_async(goal),
                 timeout,
-                "send base reposition goal",
+                f"send {context} goal",
             )
             if not handle.accepted:
-                raise PlanningFailure("Nav2 rejected the base reposition goal")
+                raise PlanningFailure(f"Nav2 rejected the {context} goal")
             result_future = handle.get_result_async()
             try:
                 wrapped = self._wait_future(
-                    result_future, timeout, "execute base reposition"
+                    result_future, timeout, f"execute {context}"
                 )
             except PlanningFailure:
                 try:
                     self._wait_future(
                         handle.cancel_goal_async(),
                         min(2.0, timeout),
-                        "cancel timed-out base reposition",
+                        f"cancel timed-out {context}",
                     )
                 except PlanningFailure as cancel_error:
                     self.get_logger().warning(
@@ -1123,23 +1374,106 @@ class ManualMinimalPick(Node):
             raise ExecutionFailure(str(error)) from error
         if wrapped.status != GoalStatus.STATUS_SUCCEEDED:
             raise ExecutionFailure(
-                "Nav2 base reposition failed with action status "
-                f"{wrapped.status}"
+                f"Nav2 {context} failed with action status {wrapped.status}"
             )
 
-    def _maybe_reposition_base(
+    def recover_to_waypoint(
+        self,
+        frame_id: str,
+        position: Sequence[float],
+        orientation: Sequence[float],
+        name: str = "",
+    ) -> None:
+        """Manual recovery: fold the arm, then drive back to a recorded waypoint.
+
+        The arm must be folded before the base moves, and the base returns to
+        the last grasp waypoint so the next command starts from a known pose.
+        A scene object still attached to the end effector aborts the recovery
+        instead of folding a held payload into the robot.
+        """
+
+        if not self.execute_enabled:
+            raise PlanningFailure(
+                "manual recovery needs execute:=true so the arm can fold"
+            )
+        self._wait_for_interfaces()
+        self._wait_for_stopped_base()
+        self._wait_for_current_joints()
+        self._wait_for_gripper_joint()
+        self._fold_arm_for_recovery()
+        label = name or "recovery waypoint"
+        self.get_logger().info(
+            f"机械臂已 folded，底盘开始返回 {label}：frame={frame_id}, "
+            f"x={float(position[0]):.3f}, y={float(position[1]):.3f}。"
+        )
+        goal = waypoint_goal(frame_id, position, orientation)
+        goal.pose.header.stamp = self.get_clock().now().to_msg()
+        self._execute_navigation_goal(
+            goal, f"recovery to {label}", "recovery_navigate_timeout"
+        )
+        self._wait_for_stopped_base()
+        self.get_logger().info(
+            f"底盘已回到 {label} 并停稳；恢复流程结束。"
+        )
+
+    def _fold_arm_for_recovery(self) -> None:
+        """Restore the folded carry pose without folding a held object."""
+
+        if self._attached_scene_objects():
+            raise ExecutionFailure(
+                "恢复中止：MoveIt 场景显示末端仍附着物体；"
+                "请先手动释放物体或清空场景后再执行恢复命令。"
+            )
+        folded = self._configured_joint_pose("folded_joint_positions")
+        current = JointSolution(*self._wait_for_current_joints())
+        if self._joint_pose_reached(current, folded):
+            self.get_logger().info("机械臂已经处于 folded 状态，无需折叠。")
+            self._fold_completed = True
+            return
+        self.get_logger().info("恢复命令：先把机械臂折叠到 folded 位姿。")
+        self._table = self._table_collision()
+        self._add_table()
+        try:
+            plan = self._plan("fold_recovery", folded, current)
+            self._arm_motion_started = True
+            self._execute_plans([plan])
+        finally:
+            self._remove_table()
+        self._fold_completed = True
+
+    def _attached_scene_objects(self) -> bool:
+        """True when the MoveIt scene still attaches an object to the robot."""
+
+        request = GetPlanningScene.Request()
+        request.components.components = PlanningSceneComponents.ROBOT_STATE
+        response = self._wait_future(
+            self.get_scene_client.call_async(request),
+            float(self.get_parameter("stage_timeout").value),
+            "read attached objects for recovery",
+        )
+        return bool(response.scene.robot_state.attached_collision_objects)
+
+    def _base_reposition_allowed(self) -> bool:
+        """True when the docking pose may actually drive the base."""
+
+        return self.execute_enabled and bool(
+            self.get_parameter("base_reposition_enabled").value
+        )
+
+    def _object_aligned_approach(
         self,
         detected_target: DetectedTarget,
-        catalog,
         resolved,
         geometry,
         expanded: JointSolution,
-        folded: JointSolution,
-    ) -> DetectedTarget:
-        if not self.execute_enabled or not bool(
-            self.get_parameter("base_reposition_enabled").value
-        ):
-            return detected_target
+        clearance_override: float | None = None,
+    ) -> tuple[str, BaseApproachPose, float]:
+        """Compute the object-aligned docking pose without driving anywhere.
+
+        Returns the frame, the safe docking pose and how far the base must yaw
+        to face the object, so callers can decide whether aligning is worth a
+        base move before committing to one.
+        """
 
         frame_id = str(
             self.get_parameter("base_reposition_frame").value
@@ -1149,22 +1483,36 @@ class ManualMinimalPick(Node):
         clearance = float(
             self.get_parameter("base_reposition_table_clearance").value
         )
+        if clearance_override is not None:
+            # A reach recovery docks closer to the table than the preferred
+            # pose, still bounded by base_reposition_min_table_clearance below.
+            clearance = float(clearance_override)
+            self.get_logger().info(
+                f"抓取恢复：本次靠近使用桌沿净距 {clearance:.3f} m"
+                f"（首选 {float(self.get_parameter('base_reposition_table_clearance').value):.3f} m）。"
+            )
+        minimum_clearance = float(
+            self.get_parameter("base_reposition_min_table_clearance").value
+        )
+        retry_step = float(
+            self.get_parameter("base_reposition_retry_step").value
+        )
+        maximum_retries = int(
+            self.get_parameter("grasp_max_recovery_attempts").value
+        )
         maximum_translation = float(
             self.get_parameter("base_reposition_max_translation").value
         )
-        translation_tolerance = float(
-            self.get_parameter("base_reposition_translation_tolerance").value
-        )
-        yaw_tolerance = float(
-            self.get_parameter("base_reposition_yaw_tolerance").value
-        )
-        if (
-            clearance <= 0.0
-            or maximum_translation <= 0.0
-            or translation_tolerance < 0.0
-            or yaw_tolerance < 0.0
-        ):
-            raise PlanningFailure("invalid base reposition safety parameters")
+        if maximum_translation <= 0.0:
+            raise PlanningFailure(
+                "base_reposition_max_translation must be positive"
+            )
+        try:
+            clearance_options = base_clearance_candidates(
+                clearance, minimum_clearance, retry_step, maximum_retries
+            )
+        except ValueError as error:
+            raise PlanningFailure(str(error)) from error
 
         table = self._table_collision_in_frame(frame_id)
         if len(table.primitives) != 1 or len(table.primitive_poses) != 1:
@@ -1180,31 +1528,55 @@ class ManualMinimalPick(Node):
         base_x, base_y, unused_base_z, base_yaw = self._base_pose_in_frame(
             frame_id
         )
-        try:
-            approach = table_approach_pose(
-                (pose.position.x, pose.position.y),
-                table_yaw,
-                shape.dimensions,
-                object_position,
-                (base_x, base_y, base_yaw),
-                clearance,
+        approach = None
+        reach_failure = None
+        for index, candidate_clearance in enumerate(clearance_options):
+            try:
+                candidate = table_approach_pose(
+                    (pose.position.x, pose.position.y),
+                    table_yaw,
+                    shape.dimensions,
+                    object_position,
+                    (base_x, base_y, base_yaw),
+                    candidate_clearance,
+                )
+            except ValueError as error:
+                raise PlanningFailure(str(error)) from error
+            if candidate.translation > maximum_translation:
+                # The preferred clearance is the farthest pose from the table,
+                # so it already minimises the drive; a closer retry only ever
+                # asks for more travel.
+                raise PlanningFailure(
+                    "safe object-aligned base pose requires "
+                    f"{candidate.translation:.3f} m travel, above the configured "
+                    f"{maximum_translation:.3f} m local-reposition limit"
+                )
+            try:
+                self._validate_base_approach_reach(
+                    candidate, detected_target, resolved, geometry, expanded
+                )
+            except ReachabilityFailure as error:
+                reach_failure = error
+                if index + 1 < len(clearance_options):
+                    self.get_logger().warning(
+                        f"抓取可达性优化：桌沿净距 {candidate_clearance:.3f} m 的"
+                        f"候选底盘位姿不可用（{error}）；第 {index + 1}/"
+                        f"{len(clearance_options) - 1} 次优化将净距降到 "
+                        f"{clearance_options[index + 1]:.3f} m 再试。"
+                    )
+                continue
+            approach = candidate
+            break
+        if approach is None:
+            raise reach_failure or ReachabilityFailure(
+                "no safe base approach is inside the arm workspace"
             )
-        except ValueError as error:
-            raise PlanningFailure(str(error)) from error
-        if approach.translation > maximum_translation:
-            raise PlanningFailure(
-                "safe object-aligned base pose requires "
-                f"{approach.translation:.3f} m travel, above the configured "
-                f"{maximum_translation:.3f} m local-reposition limit"
-            )
-        self._validate_base_approach_reach(
-            approach, detected_target, resolved, geometry, expanded
-        )
 
         yaw_change = abs(_wrapped_angle(approach.yaw - base_yaw))
         self.get_logger().info(
             "目标物体对应的安全底盘位姿：frame=%s, x=%.3f, y=%.3f, "
-            "yaw=%.1f°, 当前桌边=%s, 桌沿净距=%.3f m, 物体距离=%.3f m。"
+            "yaw=%.1f°, 当前桌边=%s, 桌沿净距=%.3f m, 物体距离=%.3f m，"
+            "偏轴=%.1f°。"
             % (
                 frame_id,
                 approach.x,
@@ -1213,7 +1585,84 @@ class ManualMinimalPick(Node):
                 approach.table_side,
                 approach.table_clearance,
                 approach.object_distance,
+                math.degrees(yaw_change),
             )
+        )
+        return frame_id, approach, yaw_change
+
+    def _alignment_needed(
+        self,
+        detected_target: DetectedTarget,
+        resolved,
+        geometry,
+        expanded: JointSolution,
+    ) -> bool:
+        """Decide whether to dock before the first grasp plan.
+
+        The catalogue's front-surface depth correction assumes the object faces
+        the robot, and an oblique approach also sweeps the wrist closer to the
+        table edge.  A small off-axis view is harmless and must not cost a base
+        move; only a deviation beyond ``base_reposition_align_yaw_threshold``
+        earns the aligning secondary positioning.
+        """
+
+        if not self._base_reposition_allowed():
+            return False
+        threshold = float(
+            self.get_parameter("base_reposition_align_yaw_threshold").value
+        )
+        if threshold <= 0.0:
+            raise PlanningFailure(
+                "base_reposition_align_yaw_threshold must be positive"
+            )
+        try:
+            unused_frame, unused_approach, yaw_change = (
+                self._object_aligned_approach(
+                    detected_target, resolved, geometry, expanded
+                )
+            )
+        except PlanningFailure as error:
+            # An unreachable docking pose is no reason to refuse an in-place
+            # grasp; plan where the robot stands and let a failure decide.
+            self.get_logger().warning(
+                f"无法评估底盘对齐位姿（{error}）；先在原地尝试抓取规划。"
+            )
+            return False
+        if yaw_change <= threshold:
+            self.get_logger().info(
+                f"目标偏轴 {math.degrees(yaw_change):.1f}°，未超过对齐阈值 "
+                f"{math.degrees(threshold):.1f}°；先在原地尝试抓取规划。"
+            )
+            return False
+        self.get_logger().warning(
+            f"目标偏轴 {math.degrees(yaw_change):.1f}°，超过对齐阈值 "
+            f"{math.degrees(threshold):.1f}°；先做底盘二次定位对齐，再规划抓取。"
+        )
+        return True
+
+    def _maybe_reposition_base(
+        self,
+        detected_target: DetectedTarget,
+        catalog,
+        resolved,
+        geometry,
+        expanded: JointSolution,
+        folded: JointSolution,
+        clearance_override: float | None = None,
+    ) -> DetectedTarget:
+        if not self._base_reposition_allowed():
+            return detected_target
+
+        translation_tolerance = float(
+            self.get_parameter("base_reposition_translation_tolerance").value
+        )
+        yaw_tolerance = float(
+            self.get_parameter("base_reposition_yaw_tolerance").value
+        )
+        if translation_tolerance < 0.0 or yaw_tolerance < 0.0:
+            raise PlanningFailure("invalid base reposition safety parameters")
+        frame_id, approach, yaw_change = self._object_aligned_approach(
+            detected_target, resolved, geometry, expanded, clearance_override
         )
         if (
             approach.translation <= translation_tolerance
@@ -1636,7 +2085,7 @@ class ManualMinimalPick(Node):
                 lift_solutions.append(solution)
                 seed = solution.values
         except GraspKinematicsError as error:
-            raise PlanningFailure(str(error)) from error
+            raise reach_or_planning_failure(error) from error
         return self._finish_motion(
             approach_solutions, lift_solutions, grasp_solution, target, lift_z
         )
@@ -1715,10 +2164,12 @@ class ManualMinimalPick(Node):
             )
         if options:
             return options
-        raise PlanningFailure(
-            "no top grasp pose inside the arm workspace: "
-            f"{failure}"
-        )
+        detail = f"no top grasp pose inside the arm workspace: {failure}"
+        if isinstance(failure, (ArmReachError, ReachabilityFailure)):
+            # Every tried pitch was blocked by the workspace itself, so a
+            # nearer base pose is worth another attempt.
+            raise ReachabilityFailure(detail)
+        raise PlanningFailure(detail)
 
     def _select_top_motion(self, option: TopMotionOption, geometry) -> None:
         self._tool_pitch_used = option.tool_pitch
@@ -1831,10 +2282,31 @@ class ManualMinimalPick(Node):
     ):
         minimum_lift = float(self.get_parameter("minimum_lift_distance").value)
         available_lift = lift_z - target[2]
-        if available_lift + 1e-6 < minimum_lift:
-            raise PlanningFailure(
-                f"available lift {available_lift:.4f} m is below "
-                f"the required {minimum_lift:.3f} m"
+        minimum_safe_lift = float(
+            self.get_parameter("minimum_safe_lift_distance").value
+        )
+        adaptive_enabled = bool(
+            self.get_parameter("adaptive_grasp_recovery_enabled").value
+        )
+        try:
+            effective_minimum = effective_lift_requirement(
+                minimum_lift,
+                available_lift,
+                minimum_safe_lift,
+                adaptive_enabled,
+            )
+        except ValueError as error:
+            raise PlanningFailure(str(error)) from error
+        if effective_minimum + 1e-6 < minimum_lift:
+            self.get_logger().warning(
+                "抬升高度优化：可用最大抬升 %.4f m 低于首选 %.3f m；"
+                "本次将要求降到可用上限 %.4f m（硬安全下限 %.3f m）。"
+                % (
+                    available_lift,
+                    minimum_lift,
+                    effective_minimum,
+                    minimum_safe_lift,
+                )
             )
         return_solutions = list(reversed(lift_solutions[:-1])) + [grasp_solution]
         return approach_solutions, lift_solutions + return_solutions, lift_z
@@ -1952,19 +2424,28 @@ class ManualMinimalPick(Node):
             + (f"; last failures: {detail}" if detail else "")
         )
 
-    def _execute_plans(
-        self,
-        plans: Sequence[PlannedSegment],
-        *,
-        monitor_grasp: bool = False,
-    ) -> None:
-        timeout = float(self.get_parameter("stage_timeout").value)
-        monitor_period = float(
-            self.get_parameter("gripper_contact_poll_period").value
+    def _execute_plans(self, plans: Sequence[PlannedSegment]) -> None:
+        """Run MoveIt trajectories to completion.
+
+        No grasp check runs here: lift and return must not be interrupted by
+        contact or pressure observations.  The verified squeeze is maintained
+        by the pressure hold instead, and is never released mid-air.
+        """
+
+        timeout_scale = float(
+            self.get_parameter("execution_timeout_scale").value
         )
+        if timeout_scale < 1.0:
+            raise ExecutionFailure("execution_timeout_scale must be at least 1.0")
+        stage_timeout = float(self.get_parameter("stage_timeout").value)
         for plan in plans:
-            if monitor_grasp:
-                self._verify_gripper_hold_during_motion()
+            # Never cancel a slow-but-valid trajectory halfway; the planned
+            # duration already accounts for the configured velocity scaling.
+            timeout = execution_timeout(
+                stage_timeout,
+                planned_trajectory_seconds(plan.trajectory),
+                timeout_scale,
+            )
             goal = ExecuteTrajectory.Goal()
             goal.trajectory = plan.trajectory
             try:
@@ -1979,30 +2460,12 @@ class ManualMinimalPick(Node):
                 raise ExecutionFailure(f"MoveIt rejected {plan.label} execution")
             result_future = handle.get_result_async()
             try:
-                if monitor_grasp:
-                    deadline = time.monotonic() + timeout
-                    while not result_future.done():
-                        self._verify_gripper_hold_during_motion()
-                        remaining = deadline - time.monotonic()
-                        if remaining <= 0.0:
-                            handle.cancel_goal_async()
-                            raise PlanningFailure(
-                                f"execute {plan.label} timed out after "
-                                f"{timeout:.1f} seconds"
-                            )
-                        time.sleep(min(monitor_period, remaining))
-                    exception = result_future.exception()
-                    if exception is not None:
-                        raise PlanningFailure(
-                            f"execute {plan.label} failed: {exception}"
-                        )
-                    wrapped = result_future.result()
-                    self._verify_gripper_hold_during_motion()
-                else:
-                    wrapped = self._wait_future(
-                        result_future, timeout, f"execute {plan.label}"
-                    )
+                wrapped = self._wait_future(
+                    result_future, timeout, f"execute {plan.label}"
+                )
             except PlanningFailure as error:
+                if not result_future.done():
+                    handle.cancel_goal_async()
                 raise ExecutionFailure(str(error)) from error
             except ExecutionFailure:
                 if not result_future.done():
@@ -2080,13 +2543,95 @@ class ManualMinimalPick(Node):
         return result
 
     def _command_gripper(self, position: float, closing: bool):
+        if not closing:
+            # Stop re-sending the squeeze before the release command, so the
+            # hold can never race an intentional open.
+            self._stop_gripper_pressure_hold()
         unused_handle, result_future = self._start_gripper_command(position, closing)
         result = self._finish_gripper_command(result_future, closing)
         if not closing:
             self._gripper_hold_position = None
-            self._gripper_hold_last_valid_at = 0.0
-            self._gripper_hold_loss_announced = False
         return result
+
+    def _send_gripper_pressure_command(
+        self, position: float, max_effort: float
+    ) -> None:
+        """Fire one squeeze command without waiting for its result."""
+
+        goal = GripperCommand.Goal()
+        goal.command.position = float(position)
+        goal.command.max_effort = float(max_effort)
+        future = self.gripper_client.send_goal_async(goal)
+        future.add_done_callback(self._on_pressure_command_sent)
+
+    def _on_pressure_command_sent(self, future) -> None:
+        try:
+            handle = future.result()
+        except Exception as error:  # noqa: BLE001 - the hold keeps retrying
+            self.get_logger().warning(
+                f"夹持压力保持命令发送失败，将继续重发：{error}",
+                throttle_duration_sec=2.0,
+            )
+            return
+        if not handle.accepted:
+            self.get_logger().warning(
+                "夹持压力保持命令被夹爪控制器拒绝，将继续重发。",
+                throttle_duration_sec=2.0,
+            )
+
+    def _on_gripper_pressure_hold_error(self, error: Exception) -> None:
+        self.get_logger().warning(
+            f"夹持压力保持命令异常，将继续重发：{error}",
+            throttle_duration_sec=2.0,
+        )
+
+    def _start_gripper_pressure_hold(self) -> None:
+        """Keep both fingers loaded from lift start until the cycle ends."""
+
+        if self._gripper_pressure_hold is not None:
+            return
+        if not bool(
+            self.get_parameter("gripper_pressure_hold_enabled").value
+        ):
+            self.get_logger().warning(
+                "夹持压力保持已关闭：抬升期间只依赖最后一次闭合位置目标。"
+            )
+            return
+        if self._gripper_hold_position is None:
+            raise ExecutionFailure(
+                "cannot hold grasp pressure without a verified pressure target"
+            )
+        try:
+            hold = GripperPressureHold(
+                self._gripper_hold_position,
+                float(self.get_parameter("gripper_max_effort").value),
+                float(self.get_parameter("gripper_pressure_hold_period").value),
+                self._send_gripper_pressure_command,
+                self._on_gripper_pressure_hold_error,
+            )
+        except ValueError as error:
+            raise ExecutionFailure(str(error)) from error
+        hold.start()
+        self._gripper_pressure_hold = hold
+        self.get_logger().info(
+            f"夹持压力保持已启动：每 {hold.period:.2f} s 重发一次 "
+            f"joint={hold.position:.5f}、effort={hold.max_effort:.2f} N·m，"
+            "直到本次抓取结束。"
+        )
+
+    def _stop_gripper_pressure_hold(self) -> None:
+        hold = self._gripper_pressure_hold
+        self._gripper_pressure_hold = None
+        if hold is None:
+            return
+        if hold.stop():
+            self.get_logger().info(
+                f"夹持压力保持结束：抬升/返回期间共重发 {hold.resends} 次压力命令。"
+            )
+        else:
+            self.get_logger().warning(
+                "夹持压力保持线程未在超时内退出；松开命令仍会发送。"
+            )
 
     def _measured_gripper_pressure_state(self) -> tuple[float, float]:
         """Return fresh measured position and effort for pressure checks."""
@@ -2113,78 +2658,6 @@ class ManualMinimalPick(Node):
                 "cannot verify gripper pressure without fresh measured effort"
             )
         return float(position), float(effort)
-
-    def _gripper_hold_observation(
-        self,
-    ) -> tuple[bool, set[str], float, float]:
-        """Observe whether the verified squeeze is still physically loaded."""
-
-        if self._gripper_hold_position is None:
-            raise ExecutionFailure(
-                "cannot monitor grasp without a retained pressure target"
-            )
-        if bool(
-            self.get_parameter("gripper_require_gazebo_contacts").value
-        ):
-            contacts, unused_depths = self._gazebo_target_finger_contacts()
-        else:
-            # Real hardware has no Gazebo contact stream.  The close phase has
-            # already checked MoveIt geometry; during carry, retain the actual
-            # position-error plus joint-effort requirements.
-            contacts = set(self.GRIPPER_CONTACT_LINKS)
-        position, effort = self._measured_gripper_pressure_state()
-        pressure_applied = gripper_pressure_is_applied(
-            position,
-            self._gripper_hold_position,
-            effort,
-            float(
-                self.get_parameter("gripper_minimum_pressure_error").value
-            ),
-            float(
-                self.get_parameter("gripper_minimum_holding_effort").value
-            ),
-        )
-        valid = set(self.GRIPPER_CONTACT_LINKS).issubset(contacts) and pressure_applied
-        return valid, contacts, position, effort
-
-    def _verify_gripper_hold_during_motion(self) -> None:
-        """Abort carry if actual contact or squeeze pressure is lost."""
-
-        valid, contacts, position, effort = self._gripper_hold_observation()
-        now = time.monotonic()
-        if valid:
-            self._gripper_hold_last_valid_at = now
-            self._gripper_hold_loss_announced = False
-            return
-
-        grace = float(
-            self.get_parameter("gripper_hold_contact_loss_timeout").value
-        )
-        if grace < 0.0:
-            raise ExecutionFailure(
-                "gripper_hold_contact_loss_timeout cannot be negative"
-            )
-        elapsed = now - self._gripper_hold_last_valid_at
-        missing = set(self.GRIPPER_CONTACT_LINKS) - contacts
-        detail = (
-            "missing contacts=" + ", ".join(sorted(missing))
-            if missing
-            else "holding pressure below threshold"
-        )
-        if elapsed <= grace:
-            if not self._gripper_hold_loss_announced:
-                self.get_logger().warning(
-                    "夹持监控检测到瞬时失压，等待短暂恢复："
-                    f"{detail}（position={position:.5f}, effort={effort:.3f}）。"
-                )
-                self._gripper_hold_loss_announced = True
-            return
-        raise ExecutionFailure(
-            "抬升过程中夹持失效，已停止轨迹："
-            f"{detail} 持续 {elapsed:.2f} 秒"
-            f"（position={position:.5f}, effort={effort:.3f}, "
-            f"hold_target={self._gripper_hold_position:.5f}）"
-        )
 
     def _collision_robot_state(self) -> RobotState:
         """Snapshot the measured arm and gripper joints for collision checks."""
@@ -2524,8 +2997,6 @@ class ManualMinimalPick(Node):
                 minimum_holding_effort=minimum_holding_effort,
             ):
                 self._gripper_hold_position = pressure_target
-                self._gripper_hold_last_valid_at = time.monotonic()
-                self._gripper_hold_loss_announced = False
                 self.get_logger().info(
                     "抓取验证通过：Gazebo 确认左右夹爪持续接触目标，且"
                     f"连续 {hold_time:.2f} 秒内关节已稳定停止并保持实测压力"
@@ -2752,6 +3223,262 @@ class ManualMinimalPick(Node):
         self._apply_scene(scene, "detach grasped object")
         self._target_attached = False
 
+    def _plan_grasp_cycle(
+        self,
+        detected_target: DetectedTarget,
+        resolved,
+        geometry,
+        expanded: JointSolution,
+        folded: JointSolution,
+    ) -> GraspPlan:
+        """Plan expand/approach/carry/fold for the current base pose."""
+
+        # Keep the arm folded while perception collects stable samples, then
+        # refresh the actual start state immediately before planning.
+        current = JointSolution(*self._wait_for_current_joints())
+        grasp = detected_target.grasp_position
+        mode = grasp_mode(resolved)
+        self._target = self._make_target_collision(
+            resolved, geometry, detected_target.object_center
+        )
+
+        self._add_table()
+        expand_plans = []
+        if not self._joint_pose_reached(current, expanded):
+            expand_plans = [self._plan("expand", expanded, current)]
+
+        if mode == "top":
+            options = self._top_motion_options(
+                grasp, resolved, geometry, expanded.values
+            )
+            option, approach_plans, fold_plans = self._preplan_top_options(
+                options, expanded, folded, geometry
+            )
+            approach, carry, lift_z = (
+                option.approach,
+                option.carry,
+                option.lift_z,
+            )
+        else:
+            approach, carry, lift_z = self._build_side_motion(
+                grasp, resolved, expanded.values
+            )
+            approach_plans = self._plan_chain("approach", approach, expanded)
+            self._plan_chain("carry_preflight", carry, approach[-1])
+            fold_plans = [self._plan("fold", folded, approach[-1])]
+
+        return GraspPlan(
+            mode=mode,
+            grasp=grasp,
+            planned_grasp=self._grasp_target_used or grasp,
+            approach=approach,
+            expand_plans=expand_plans,
+            approach_plans=approach_plans,
+            carry=carry,
+            fold_plans=fold_plans,
+            lift_z=lift_z,
+        )
+
+    def _acquire_grasp_plan(
+        self,
+        catalog,
+        resolved,
+        geometry,
+        expanded: JointSolution,
+        folded: JointSolution,
+    ) -> tuple[DetectedTarget, GraspPlan]:
+        """Plan the grasp, moving the base only when planning demands it.
+
+        The robot first tries to grasp exactly where it already stands, so a
+        grasp that plans in place never moves the base.  The sequence is:
+
+        ``phase 0``
+            plan at the original pose; any planning failure here earns the
+            object-aligned docking (二次定位);
+        ``phase 1``
+            plan at the docked pose; only a *reachability* failure here earns
+            the back-off and closer re-dock (三次定位);
+        ``phase 2+``
+            plan again after each back-off/re-dock, until the budget from
+            ``grasp_reach_recovery_attempts`` is spent.
+
+        Docking can stop a few centimetres away from the commanded pose, so the
+        refreshed target may still be out of reach even though the planned pose
+        validated; backing off restores a run-up and the next clearance step
+        docks closer to the object.
+        """
+
+        attempts = int(
+            self.get_parameter("grasp_reach_recovery_attempts").value
+        )
+        if attempts < 0:
+            raise PlanningFailure(
+                "grasp_reach_recovery_attempts cannot be negative"
+            )
+        backoff = float(
+            self.get_parameter("grasp_reach_backoff_distance").value
+        )
+        maximum_translation = float(
+            self.get_parameter("base_reposition_max_translation").value
+        )
+        if backoff <= 0.0 or backoff >= maximum_translation:
+            raise PlanningFailure(
+                "grasp_reach_backoff_distance must be positive and below "
+                "base_reposition_max_translation"
+            )
+        clearance_options = self._base_clearance_options()
+        can_dock = self._base_reposition_allowed()
+
+        detected_target = self._wait_for_named_target(
+            catalog, resolved, geometry
+        )
+        aligned = False
+        if self._alignment_needed(
+            detected_target, resolved, geometry, expanded
+        ):
+            # Off-axis beyond the threshold: align first, then plan.
+            detected_target = self._maybe_reposition_base(
+                detected_target,
+                catalog,
+                resolved,
+                geometry,
+                expanded,
+                folded,
+            )
+            aligned = True
+        recoveries = 0
+        while True:
+            try:
+                plan = self._plan_grasp_cycle(
+                    detected_target, resolved, geometry, expanded, folded
+                )
+            except ReachabilityFailure as error:
+                if not can_dock:
+                    # Plan-only runs and disabled docking must report the
+                    # reach failure instead of driving the base.
+                    raise
+                if not aligned:
+                    self.get_logger().warning(
+                        f"原始位置抓取规划失败（{error}）；开始底盘二次定位。"
+                    )
+                    detected_target = self._maybe_reposition_base(
+                        detected_target,
+                        catalog,
+                        resolved,
+                        geometry,
+                        expanded,
+                        folded,
+                    )
+                    aligned = True
+                    continue
+                if recoveries >= attempts:
+                    raise
+                recoveries += 1
+                clearance = clearance_options[
+                    min(recoveries, len(clearance_options) - 1)
+                ]
+                self.get_logger().warning(
+                    f"二次定位后仍不可达（{error}）；第 {recoveries}/{attempts} 次"
+                    f"倒退 {backoff:.2f} m 重新起跑，再做底盘三次定位"
+                    f"（桌沿净距 {clearance:.3f} m）。"
+                )
+                detected_target = self._back_off_and_detect(
+                    catalog, resolved, geometry, folded, backoff
+                )
+                detected_target = self._maybe_reposition_base(
+                    detected_target,
+                    catalog,
+                    resolved,
+                    geometry,
+                    expanded,
+                    folded,
+                    clearance_override=clearance,
+                )
+            except PlanningFailure:
+                if not can_dock or aligned:
+                    # Only the failure at the original pose earns a docking;
+                    # afterwards the error is reported instead of driving on.
+                    raise
+                self.get_logger().warning(
+                    "原始位置抓取规划失败；开始底盘二次定位后重试。"
+                )
+                detected_target = self._maybe_reposition_base(
+                    detected_target,
+                    catalog,
+                    resolved,
+                    geometry,
+                    expanded,
+                    folded,
+                )
+                aligned = True
+            else:
+                if not aligned:
+                    self.get_logger().info(
+                        "原始位置即可完成抓取规划，直接抓取，不做底盘二次定位。"
+                    )
+                return detected_target, plan
+
+    def _base_clearance_options(self) -> list[float]:
+        try:
+            return base_clearance_candidates(
+                float(
+                    self.get_parameter("base_reposition_table_clearance").value
+                ),
+                float(
+                    self.get_parameter(
+                        "base_reposition_min_table_clearance"
+                    ).value
+                ),
+                float(self.get_parameter("base_reposition_retry_step").value),
+                int(self.get_parameter("grasp_max_recovery_attempts").value),
+            )
+        except ValueError as error:
+            raise PlanningFailure(str(error)) from error
+
+    def _back_off_and_detect(
+        self,
+        catalog,
+        resolved,
+        geometry,
+        folded: JointSolution,
+        distance: float,
+    ) -> DetectedTarget:
+        """Reverse away from the table, then re-read the target."""
+
+        frame_id = str(
+            self.get_parameter("base_reposition_frame").value
+        ).lstrip("/")
+        if not frame_id:
+            raise PlanningFailure("base_reposition_frame must not be empty")
+        base_x, base_y, unused_z, base_yaw = self._base_pose_in_frame(frame_id)
+        # Only x/y/yaw drive the goal; the clearance fields describe a docking
+        # pose and are unused by a straight retreat.
+        retreat = BaseApproachPose(
+            x=base_x - distance * math.cos(base_yaw),
+            y=base_y - distance * math.sin(base_yaw),
+            yaw=base_yaw,
+            table_side="",
+            table_clearance=0.0,
+            object_distance=0.0,
+            translation=distance,
+        )
+        self.get_logger().info(
+            f"抓取可达性恢复：底盘沿当前朝向后退出 {distance:.2f} m，"
+            "随后重新靠近物体。"
+        )
+        self._ensure_folded_for_base_reposition(
+            JointSolution(*self._wait_for_current_joints()), folded
+        )
+        # Nav2 owns obstacle avoidance while the base moves, so the table must
+        # not stay in MoveIt's scene with the old map -> base_link transform.
+        self._remove_table()
+        self._navigate_to_base_approach(retreat, frame_id)
+        self._wait_for_stopped_base()
+        with self._detection_condition:
+            self._detection_messages.clear()
+        self._table = self._table_collision()
+        return self._wait_for_named_target(catalog, resolved, geometry)
+
     def run_once(self) -> int:
         object_name = str(self.get_parameter("object_name").value).strip()
         if not object_name:
@@ -2781,55 +3508,18 @@ class ManualMinimalPick(Node):
         self._verify_arm_model(JointSolution(*self._wait_for_current_joints()))
         expanded = self._configured_joint_pose("expanded_joint_positions")
         folded = self._configured_joint_pose("folded_joint_positions")
-        detected_target = self._wait_for_named_target(
-            catalog, resolved, geometry
-        )
-        detected_target = self._maybe_reposition_base(
-            detected_target,
-            catalog,
-            resolved,
-            geometry,
-            expanded,
-            folded,
-        )
-        # Keep the arm folded while perception collects stable samples, then
-        # refresh the actual start state immediately before planning.
-        current = JointSolution(*self._wait_for_current_joints())
-        grasp = detected_target.grasp_position
-        mode = grasp_mode(resolved)
         self._gazebo_target_model_name = resolved.canonical_name
-        self._target = self._make_target_collision(
-            resolved, geometry, detected_target.object_center
+        detected_target, grasp_plan = self._acquire_grasp_plan(
+            catalog, resolved, geometry, expanded, folded
         )
-
-        self._add_table()
-        expand_plans = []
-        if not self._joint_pose_reached(current, expanded):
-            expand_plans = [self._plan("expand", expanded, current)]
-
-        if mode == "top":
-            options = self._top_motion_options(
-                grasp, resolved, geometry, expanded.values
-            )
-            option, approach_plans, fold_plans = self._preplan_top_options(
-                options, expanded, folded, geometry
-            )
-            approach, carry, lift_z = (
-                option.approach,
-                option.carry,
-                option.lift_z,
-            )
-        else:
-            approach, carry, lift_z = self._build_side_motion(
-                grasp, resolved, expanded.values
-            )
-            approach_plans = self._plan_chain("approach", approach, expanded)
-            grasp_solution = approach[-1]
-            self._plan_chain("carry_preflight", carry, grasp_solution)
-            fold_plans = [self._plan("fold", folded, grasp_solution)]
-
-        planned_grasp = self._grasp_target_used or grasp
-
+        mode = grasp_plan.mode
+        approach = grasp_plan.approach
+        carry = grasp_plan.carry
+        lift_z = grasp_plan.lift_z
+        planned_grasp = grasp_plan.planned_grasp
+        expand_plans = grasp_plan.expand_plans
+        approach_plans = grasp_plan.approach_plans
+        fold_plans = grasp_plan.fold_plans
         self.get_logger().info(
             f"Target {resolved.canonical_name} ({detected_target.tracking_id}, "
             f"confidence={detected_target.confidence:.3f}): YOLO surface="
@@ -2892,33 +3582,7 @@ class ManualMinimalPick(Node):
                 float(self.get_parameter("gripper_open_position").value), False
             )
             raise
-        self.get_logger().info(
-            "开始抬升：gripper_controller 将持续保持闭合位置目标 "
-            f"{self._gripper_hold_position:.5f}，直到完整抬升和返回结束。"
-        )
-        try:
-            self._execute_plans(carry_plans, monitor_grasp=True)
-        except ExecutionFailure:
-            # Do not leave a stale MoveIt attachment or a closed gripper after
-            # physical contact/pressure is lost in mid-carry.
-            self._detach_target()
-            try:
-                self._command_gripper(
-                    float(
-                        self.get_parameter("gripper_open_position").value
-                    ),
-                    False,
-                )
-            except ExecutionFailure as cleanup_error:
-                self.get_logger().warning(
-                    "夹持失效后无法重新张开夹爪："
-                    f"{cleanup_error}"
-                )
-            raise
-        self._detach_target()
-        self._command_gripper(
-            float(self.get_parameter("gripper_open_position").value), False
-        )
+        self._carry_and_release(carry_plans)
         self._execute_plans(fold_plans)
         self._fold_completed = True
         self._remove_table()
@@ -2926,6 +3590,37 @@ class ManualMinimalPick(Node):
             "最小抓取完成：物体已抬升、返回抓取姿态并松开，机械臂已折叠。"
         )
         return 0
+
+    def _carry_and_release(self, carry_plans: Sequence[PlannedSegment]) -> None:
+        """Lift, return and release while the verified squeeze is maintained.
+
+        Once the grasp has been verified the fingers must stay loaded for the
+        whole cycle: the pressure hold re-commands the proofed squeeze, the
+        lift/return trajectory runs without any grasp check, and a motion
+        failure keeps the object instead of dropping or folding it.
+        """
+
+        self._start_gripper_pressure_hold()
+        self.get_logger().info(
+            "开始抬升：直至本次抓取结束前持续对中施加夹持压力，"
+            "抬升与放回期间不进行任何夹持检测，也不中断该段轨迹。"
+        )
+        try:
+            self._execute_plans(carry_plans)
+        except ExecutionFailure as error:
+            # No release and no detach here: opening the gripper in mid-air
+            # would drop the object.  Keep squeezing and let the operator see
+            # the attachment and the remaining trajectory error.
+            self.get_logger().error(
+                "抬升/返回执行中断；继续保持夹持压力和末端附着，"
+                f"不会在空中松开物体：{error}"
+            )
+            raise
+        self._detach_target()
+        self._stop_gripper_pressure_hold()
+        self._command_gripper(
+            float(self.get_parameter("gripper_open_position").value), False
+        )
 
 
 def main(args=None) -> None:
@@ -2964,6 +3659,10 @@ def main(args=None) -> None:
                 node._remove_table()
             except PlanningFailure as error:
                 node.get_logger().warning(f"Could not remove table scene: {error}")
+        # Stop re-sending before the node is destroyed.  The gripper controller
+        # keeps the last commanded squeeze either way, and a thread outliving
+        # the node would only fail on a dead client.
+        node._stop_gripper_pressure_hold()
         executor.shutdown()
         spin_thread.join(timeout=2.0)
         node.destroy_node()

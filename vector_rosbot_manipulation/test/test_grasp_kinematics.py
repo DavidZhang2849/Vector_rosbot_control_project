@@ -13,6 +13,7 @@ from ament_index_python.packages import (
 from vector_rosbot_manipulation.grasp_kinematics import (
     TOP_TOOL_PITCH,
     ArmGeometry,
+    ArmReachError,
     GraspKinematicsError,
     linear_positions,
     object_center_from_front_surface,
@@ -138,6 +139,13 @@ def test_horizontal_inverse_matches_forward_kinematics():
 
 def test_unreachable_horizontal_pose_is_rejected():
     with pytest.raises(GraspKinematicsError, match="outside horizontal arm reach"):
+        ArmGeometry().solve_horizontal((1.5, 0.0, 0.8))
+
+
+def test_unreachable_horizontal_pose_is_flagged_as_a_reach_error():
+    """Only reach shortfalls may drive the base re-approach recovery."""
+
+    with pytest.raises(ArmReachError, match="outside horizontal arm reach"):
         ArmGeometry().solve_horizontal((1.5, 0.0, 0.8))
 
 

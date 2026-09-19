@@ -1,31 +1,45 @@
+import inspect
 import math
+import time
 from types import SimpleNamespace
 
 from geometry_msgs.msg import Pose
 from moveit_msgs.msg import AllowedCollisionEntry, AllowedCollisionMatrix
-from moveit_msgs.msg import CollisionObject
+from moveit_msgs.msg import CollisionObject, RobotTrajectory
 import pytest
 from shape_msgs.msg import SolidPrimitive
+from trajectory_msgs.msg import JointTrajectoryPoint
 from vector_rosbot_interfaces.msg import DetectedObject, DetectedObjectArray
 
 from vector_rosbot_manipulation.grasp_kinematics import (
     ArmGeometry,
+    ArmReachError,
+    GraspKinematicsError,
     JointSolution,
     SimpleObjectGeometry,
 )
 
 from vector_rosbot_manipulation.manual_minimal_pick import (
+    ExecutionFailure,
     GripperMotionResult,
+    GripperPressureHold,
+    InsufficientLiftFailure,
     ManualMinimalPick,
     PlanningFailure,
+    ReachabilityFailure,
     TopMotionOption,
+    base_clearance_candidates,
     contacting_target_fingers,
+    execution_timeout,
     gazebo_collision_matches_model,
     gripper_pressure_is_applied,
     gripper_position_is_stable,
     grasp_is_verified,
     model_gripper_contact_position,
     model_gripper_pressure_target,
+    effective_lift_requirement,
+    planned_trajectory_seconds,
+    reach_or_planning_failure,
     table_approach_pose,
     with_allowed_collision_pair,
 )
@@ -152,13 +166,89 @@ class MotionHarness:
             "lift_sample_step": 0.01,
             "lift_limit_margin_z": 0.01,
             "minimum_lift_distance": 0.05,
+            "adaptive_grasp_recovery_enabled": True,
+            "minimum_safe_lift_distance": 0.01,
         }
 
     def get_parameter(self, name):
         return SimpleNamespace(value=self.parameters[name])
 
     def get_logger(self):
-        return SimpleNamespace(info=self.messages.append)
+        return SimpleNamespace(
+            info=self.messages.append, warning=self.messages.append
+        )
+
+
+def test_reach_recovery_candidates_move_closer_without_crossing_safety_floor():
+    assert base_clearance_candidates(0.50, 0.46, 0.02, 3) == pytest.approx(
+        [0.50, 0.48, 0.46]
+    )
+
+
+def test_reach_recovery_candidates_clamp_a_step_that_overshoots_the_floor():
+    assert base_clearance_candidates(0.50, 0.46, 0.03, 5) == pytest.approx(
+        [0.50, 0.47, 0.46]
+    )
+
+
+def test_reach_recovery_candidates_keep_the_preferred_pose_alone_at_zero_retries():
+    assert base_clearance_candidates(0.50, 0.46, 0.02, 0) == pytest.approx([0.50])
+
+
+def test_reach_recovery_candidates_reject_an_inverted_safety_floor():
+    with pytest.raises(ValueError, match="cannot exceed preferred"):
+        base_clearance_candidates(0.46, 0.50, 0.02, 3)
+
+    with pytest.raises(ValueError, match="retry step must be positive"):
+        base_clearance_candidates(0.50, 0.46, 0.0, 3)
+
+
+def test_lift_recovery_lowers_requirement_to_available_safe_height():
+    assert effective_lift_requirement(0.05, 0.032, 0.01, True) == pytest.approx(
+        0.032
+    )
+
+
+def test_lift_recovery_keeps_the_preferred_height_when_the_arm_can_reach_it():
+    assert effective_lift_requirement(0.05, 0.05, 0.01, True) == pytest.approx(
+        0.05
+    )
+    assert effective_lift_requirement(0.05, 0.08, 0.01, True) == pytest.approx(
+        0.05
+    )
+
+
+def test_lift_recovery_never_crosses_hard_safety_floor():
+    with pytest.raises(PlanningFailure, match="hard safety minimum"):
+        effective_lift_requirement(0.05, 0.008, 0.01, True)
+
+
+def test_finish_motion_adapts_the_required_lift_to_the_arm_ceiling():
+    harness = MotionHarness()
+    target = (0.25, 0.0, 0.80)
+
+    approach, trajectory, lift_z = harness._finish_motion(
+        [], [], None, target, target[2] + 0.032
+    )
+
+    assert approach == []
+    assert lift_z == pytest.approx(target[2] + 0.032)
+    assert any("抬升高度优化" in message for message in harness.messages)
+
+
+def test_finish_motion_rejects_a_lift_below_the_hard_safety_floor():
+    harness = MotionHarness()
+
+    with pytest.raises(InsufficientLiftFailure, match="hard safety minimum"):
+        harness._finish_motion([], [], None, (0.25, 0.0, 0.80), 0.80 + 0.008)
+
+
+def test_finish_motion_keeps_the_configured_lift_without_adaptive_recovery():
+    harness = MotionHarness()
+    harness.parameters["adaptive_grasp_recovery_enabled"] = False
+
+    with pytest.raises(InsufficientLiftFailure, match="below the required"):
+        harness._finish_motion([], [], None, (0.25, 0.0, 0.80), 0.80 + 0.032)
 
 
 def top_object():
@@ -266,6 +356,29 @@ def test_table_approach_slides_along_current_edge_and_keeps_clearance():
     assert approach.table_clearance == pytest.approx(0.50)
     assert approach.object_distance == pytest.approx(0.65)
     assert approach.translation == pytest.approx(0.25, abs=1e-3)
+
+
+def test_table_approach_travel_grows_as_the_clearance_shrinks():
+    """A closer reach retry always asks for a longer drive than the preferred one.
+
+    ``_maybe_reposition_base`` therefore checks the travel limit on the
+    preferred clearance only: once that pose is out of the local-reposition
+    budget, no closer retry can bring the drive back inside it.
+    """
+
+    translations = [
+        table_approach_pose(
+            table_center=(0.0, 0.0),
+            table_yaw=0.0,
+            table_dimensions=(1.2, 0.8),
+            object_position=(0.0, 0.30),
+            current_base=(1.29, 0.30, 0.0),
+            table_clearance=clearance,
+        ).translation
+        for clearance in (0.50, 0.48, 0.46)
+    ]
+
+    assert translations[0] < translations[1] < translations[2]
 
 
 def test_table_approach_keeps_the_waypoint_side_near_a_corner():
@@ -768,3 +881,548 @@ def test_arm_model_check_only_warns_without_tf():
     )
 
     assert any("Cannot verify" in message for message in harness.messages)
+
+
+class FakeActionFuture:
+    def __init__(self, value):
+        self._value = value
+
+    def result(self):
+        return self._value
+
+    def add_done_callback(self, callback):
+        callback(self)
+
+
+class FakeGripperClient:
+    """Record squeeze commands without a controller in the graph."""
+
+    def __init__(self):
+        self.goals = []
+
+    def send_goal_async(self, goal):
+        self.goals.append(goal)
+        return FakeActionFuture(SimpleNamespace(accepted=True))
+
+
+class PressureHoldHarness:
+    """Bind the real pressure-hold wiring to a fake gripper action client."""
+
+    _send_gripper_pressure_command = (
+        ManualMinimalPick._send_gripper_pressure_command
+    )
+    _on_pressure_command_sent = ManualMinimalPick._on_pressure_command_sent
+    _on_gripper_pressure_hold_error = (
+        ManualMinimalPick._on_gripper_pressure_hold_error
+    )
+    _start_gripper_pressure_hold = ManualMinimalPick._start_gripper_pressure_hold
+    _stop_gripper_pressure_hold = ManualMinimalPick._stop_gripper_pressure_hold
+
+    def __init__(self):
+        self.gripper_client = FakeGripperClient()
+        self._gripper_hold_position = 0.0035
+        self._gripper_pressure_hold = None
+        self.parameters = {
+            "gripper_max_effort": 5.0,
+            "gripper_pressure_hold_enabled": True,
+            "gripper_pressure_hold_period": 0.01,
+        }
+
+    def get_parameter(self, name):
+        return SimpleNamespace(value=self.parameters[name])
+
+    def get_logger(self):
+        return SimpleNamespace(
+            info=lambda *args, **kwargs: None,
+            warning=lambda *args, **kwargs: None,
+        )
+
+
+def test_pressure_hold_resends_the_verified_squeeze_continuously():
+    harness = PressureHoldHarness()
+
+    harness._start_gripper_pressure_hold()
+    try:
+        deadline = time.monotonic() + 3.0
+        while (
+            len(harness.gripper_client.goals) < 3
+            and time.monotonic() < deadline
+        ):
+            time.sleep(0.005)
+        assert len(harness.gripper_client.goals) >= 3
+        assert all(
+            goal.command.position == pytest.approx(0.0035)
+            and goal.command.max_effort == pytest.approx(5.0)
+            for goal in harness.gripper_client.goals
+        )
+    finally:
+        harness._stop_gripper_pressure_hold()
+
+    assert harness._gripper_pressure_hold is None
+    sent = len(harness.gripper_client.goals)
+    time.sleep(0.05)
+    assert len(harness.gripper_client.goals) == sent
+
+
+def test_pressure_hold_requires_a_verified_target():
+    harness = PressureHoldHarness()
+    harness._gripper_hold_position = None
+
+    with pytest.raises(ExecutionFailure, match="verified pressure target"):
+        harness._start_gripper_pressure_hold()
+
+
+def test_pressure_hold_can_be_disabled():
+    harness = PressureHoldHarness()
+    harness.parameters["gripper_pressure_hold_enabled"] = False
+
+    harness._start_gripper_pressure_hold()
+    time.sleep(0.03)
+
+    assert harness.gripper_client.goals == []
+    assert harness._gripper_pressure_hold is None
+
+
+def test_pressure_hold_keeps_retrying_after_a_send_failure():
+    attempts = []
+    errors = []
+
+    def failing_send(position, effort):
+        attempts.append((position, effort))
+        raise RuntimeError("controller busy")
+
+    hold = GripperPressureHold(
+        0.0035, 5.0, 0.01, failing_send, errors.append
+    )
+
+    hold.start()
+    try:
+        deadline = time.monotonic() + 3.0
+        while len(attempts) < 3 and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert len(attempts) >= 3
+    finally:
+        assert hold.stop()
+
+    assert hold.resends == 0
+    assert hold.failures >= 3
+    assert errors
+
+
+def test_pressure_hold_rejects_an_invalid_period():
+    with pytest.raises(ValueError, match="period must be positive"):
+        GripperPressureHold(0.0035, 5.0, 0.0, lambda position, effort: None)
+
+
+def test_pressure_hold_stop_is_idempotent():
+    hold = GripperPressureHold(0.0035, 5.0, 0.01, lambda p, e: None)
+
+    hold.start()
+    assert hold.stop()
+    assert hold.stop()
+
+
+class CarryHarness:
+    """Exercise the post-verification carry policy without MoveIt."""
+
+    _carry_and_release = ManualMinimalPick._carry_and_release
+
+    def __init__(self):
+        self.events = []
+        self.fail_carry = False
+        self.parameters = {"gripper_open_position": 0.038}
+
+    def get_parameter(self, name):
+        return SimpleNamespace(value=self.parameters[name])
+
+    def get_logger(self):
+        return SimpleNamespace(
+            info=lambda *args, **kwargs: None,
+            error=lambda *args, **kwargs: None,
+        )
+
+    def _start_gripper_pressure_hold(self):
+        self.events.append("hold_start")
+
+    def _stop_gripper_pressure_hold(self):
+        self.events.append("hold_stop")
+
+    def _detach_target(self):
+        self.events.append("detach")
+
+    def _command_gripper(self, position, closing):
+        self.events.append(("gripper", closing, position))
+
+    def _execute_plans(self, plans):
+        self.events.append("carry")
+        if self.fail_carry:
+            raise ExecutionFailure("controller aborted the lift")
+
+
+def test_carry_holds_pressure_until_the_object_is_released():
+    harness = CarryHarness()
+
+    harness._carry_and_release(["lift", "return"])
+
+    assert harness.events == [
+        "hold_start",
+        "carry",
+        "detach",
+        "hold_stop",
+        ("gripper", False, 0.038),
+    ]
+
+
+def test_interrupted_carry_keeps_the_grasp_and_never_opens_mid_air():
+    harness = CarryHarness()
+    harness.fail_carry = True
+
+    with pytest.raises(ExecutionFailure, match="controller aborted the lift"):
+        harness._carry_and_release(["lift", "return"])
+
+    # No detach, no hold stop and above all no open command: the object stays
+    # gripped instead of being dropped in mid-air.
+    assert harness.events == ["hold_start", "carry"]
+
+
+def test_lift_and_return_never_run_a_grasp_check():
+    """The carry trajectory must not be interruptible by grasp observations."""
+
+    parameters = inspect.signature(ManualMinimalPick._execute_plans).parameters
+    assert "monitor_grasp" not in parameters
+    assert not hasattr(ManualMinimalPick, "_verify_gripper_hold_during_motion")
+    assert not hasattr(ManualMinimalPick, "_gripper_hold_observation")
+
+
+def test_planned_trajectory_seconds_reads_the_last_point():
+    trajectory = RobotTrajectory()
+    assert planned_trajectory_seconds(trajectory) == pytest.approx(0.0)
+
+    point = JointTrajectoryPoint()
+    point.time_from_start.sec = 12
+    point.time_from_start.nanosec = 500_000_000
+    trajectory.joint_trajectory.points = [JointTrajectoryPoint(), point]
+
+    assert planned_trajectory_seconds(trajectory) == pytest.approx(12.5)
+
+
+def test_execution_timeout_never_undercuts_the_planned_motion():
+    """A 10 % velocity-scaled lift may outlast stage_timeout; let it finish."""
+
+    assert execution_timeout(30.0, 40.0, 2.0) == pytest.approx(80.0)
+    assert execution_timeout(30.0, 3.0, 2.0) == pytest.approx(30.0)
+
+
+def test_execution_timeout_rejects_a_scale_below_one():
+    with pytest.raises(ValueError, match="at least 1.0"):
+        execution_timeout(30.0, 40.0, 0.5)
+
+
+class ReachRecoveryHarness:
+    """Exercise the back-off/re-approach loop without MoveIt or Nav2."""
+
+    _acquire_grasp_plan = ManualMinimalPick._acquire_grasp_plan
+    _base_clearance_options = ManualMinimalPick._base_clearance_options
+    _base_reposition_allowed = ManualMinimalPick._base_reposition_allowed
+
+    def __init__(self):
+        self.parameters = {
+            "grasp_reach_recovery_attempts": 2,
+            "grasp_reach_backoff_distance": 0.15,
+            "base_reposition_max_translation": 0.80,
+            "base_reposition_table_clearance": 0.50,
+            "base_reposition_min_table_clearance": 0.46,
+            "base_reposition_retry_step": 0.02,
+            "grasp_max_recovery_attempts": 3,
+            "base_reposition_enabled": True,
+        }
+        self.base_motion_allowed = True
+        self.alignment_needed = False
+        self.repositions = []
+        self.backoffs = []
+        self.plans = 0
+        self.plan_errors = []
+        # Shadow the bound node methods so the test drives both decisions.
+        self._base_reposition_allowed = lambda: self.base_motion_allowed
+        self._alignment_needed = (
+            lambda target, resolved, geometry, expanded: self.alignment_needed
+        )
+
+    def get_parameter(self, name):
+        return SimpleNamespace(value=self.parameters[name])
+
+    def get_logger(self):
+        return SimpleNamespace(
+            info=lambda *args, **kwargs: None,
+            warning=lambda *args, **kwargs: None,
+        )
+
+    def _wait_for_named_target(self, catalog, resolved, geometry):
+        del catalog, resolved, geometry
+        return "target"
+
+    def _maybe_reposition_base(
+        self,
+        target,
+        catalog,
+        resolved,
+        geometry,
+        expanded,
+        folded,
+        clearance_override=None,
+    ):
+        del catalog, resolved, geometry, expanded, folded
+        self.repositions.append(clearance_override)
+        if clearance_override is None:
+            return "docked@preferred"
+        return f"docked@{clearance_override:.3f}"
+
+    def _plan_grasp_cycle(self, target, resolved, geometry, expanded, folded):
+        del resolved, geometry, expanded, folded
+        index = self.plans
+        self.plans += 1
+        if index < len(self.plan_errors) and self.plan_errors[index] is not None:
+            raise self.plan_errors[index]
+        return f"plan-for-{target}"
+
+    def _back_off_and_detect(
+        self, catalog, resolved, geometry, folded, distance
+    ):
+        del catalog, resolved, geometry, folded
+        self.backoffs.append(distance)
+        return "target-after-backoff"
+
+
+def test_grasp_that_plans_in_place_never_moves_the_base():
+    """A grasp that plans at the original pose must not dock first."""
+
+    harness = ReachRecoveryHarness()
+
+    detected, plan = harness._acquire_grasp_plan(
+        None, None, None, None, None
+    )
+
+    assert harness.plans == 1
+    assert harness.repositions == []
+    assert harness.backoffs == []
+    assert detected == "target"
+    assert plan == "plan-for-target"
+
+
+def test_any_failure_at_the_original_pose_earns_the_secondary_docking():
+    harness = ReachRecoveryHarness()
+    harness.plan_errors = [
+        PlanningFailure("MoveIt rejected every analytically valid pitch")
+    ]
+
+    detected, plan = harness._acquire_grasp_plan(
+        None, None, None, None, None
+    )
+
+    # Exactly one docking, using the configured preferred clearance.
+    assert harness.repositions == [None]
+    assert harness.backoffs == []
+    assert detected == "docked@preferred"
+    assert plan == "plan-for-docked@preferred"
+
+
+def test_reach_failure_after_docking_backs_off_then_docks_closer():
+    harness = ReachRecoveryHarness()
+    harness.plan_errors = [
+        ReachabilityFailure("target is outside horizontal arm reach"),
+        ReachabilityFailure("still outside horizontal arm reach"),
+    ]
+
+    detected, plan = harness._acquire_grasp_plan(
+        None, None, None, None, None
+    )
+
+    # Secondary docking, then back off and dock one clearance step closer.
+    assert harness.repositions == [None, pytest.approx(0.48)]
+    assert harness.backoffs == [pytest.approx(0.15)]
+    assert detected == "docked@0.480"
+    assert plan == "plan-for-docked@0.480"
+
+
+def test_persistent_out_of_reach_reports_the_last_failure():
+    harness = ReachRecoveryHarness()
+    harness.plan_errors = [
+        ReachabilityFailure("original pose"),
+        ReachabilityFailure("after docking"),
+        ReachabilityFailure("after first recovery"),
+        ReachabilityFailure("after second recovery"),
+    ]
+
+    with pytest.raises(
+        ReachabilityFailure, match="after second recovery"
+    ):
+        harness._acquire_grasp_plan(None, None, None, None, None)
+
+    # 4 plans: original pose, secondary docking, and two recoveries.
+    assert harness.plans == 4
+    assert len(harness.backoffs) == 2
+    assert harness.repositions == [None, pytest.approx(0.48), pytest.approx(0.46)]
+
+
+def test_only_a_reach_failure_after_docking_triggers_a_third_docking():
+    harness = ReachRecoveryHarness()
+    harness.plan_errors = [
+        ReachabilityFailure("target is outside horizontal arm reach"),
+        PlanningFailure("MoveIt rejected every analytically valid pitch"),
+    ]
+
+    with pytest.raises(PlanningFailure, match="MoveIt rejected") as info:
+        harness._acquire_grasp_plan(None, None, None, None, None)
+
+    assert not isinstance(info.value, ReachabilityFailure)
+    # The secondary docking happened, but no back-off was driven for a
+    # collision failure.
+    assert harness.repositions == [None]
+    assert harness.backoffs == []
+
+
+def test_backoff_distance_must_stay_below_the_reposition_limit():
+    harness = ReachRecoveryHarness()
+    harness.parameters["grasp_reach_backoff_distance"] = 0.90
+
+    with pytest.raises(
+        PlanningFailure, match="below base_reposition_max_translation"
+    ):
+        harness._acquire_grasp_plan(None, None, None, None, None)
+
+
+def test_plan_only_run_never_drives_the_base_for_reach_recovery():
+    """With docking disabled the reach failure is reported, not chased."""
+
+    harness = ReachRecoveryHarness()
+    harness.base_motion_allowed = False
+    harness.plan_errors = [
+        ReachabilityFailure("target is outside horizontal arm reach")
+    ]
+
+    with pytest.raises(ReachabilityFailure, match="outside horizontal arm reach"):
+        harness._acquire_grasp_plan(None, None, None, None, None)
+
+    assert harness.backoffs == []
+    assert harness.plans == 1
+
+
+def test_only_arm_reach_errors_are_classified_as_reachability_failures():
+    reach = reach_or_planning_failure(
+        ArmReachError("target is outside horizontal arm reach")
+    )
+    assert isinstance(reach, ReachabilityFailure)
+
+    other = reach_or_planning_failure(
+        GraspKinematicsError("maximum Cartesian step must be positive")
+    )
+    assert not isinstance(other, ReachabilityFailure)
+    assert isinstance(other, PlanningFailure)
+
+
+class AlignmentHarness:
+    """Exercise the pre-plan alignment decision without TF or MoveIt."""
+
+    _alignment_needed = ManualMinimalPick._alignment_needed
+
+    def __init__(self):
+        self.parameters = {
+            "base_reposition_align_yaw_threshold": math.radians(20.0),
+            "base_reposition_enabled": True,
+        }
+        self.base_motion_allowed = True
+        self.yaw_change = 0.0
+        self.approach_error = None
+        self.messages = []
+        self._base_reposition_allowed = lambda: self.base_motion_allowed
+
+    def get_parameter(self, name):
+        return SimpleNamespace(value=self.parameters[name])
+
+    def get_logger(self):
+        return SimpleNamespace(
+            info=self.messages.append, warning=self.messages.append
+        )
+
+    def _object_aligned_approach(
+        self, target, resolved, geometry, expanded, clearance_override=None
+    ):
+        del target, resolved, geometry, expanded, clearance_override
+        if self.approach_error is not None:
+            raise self.approach_error
+        return "map", SimpleNamespace(), self.yaw_change
+
+
+def test_small_off_axis_deviation_plans_in_place():
+    harness = AlignmentHarness()
+    harness.yaw_change = math.radians(10.0)
+
+    assert harness._alignment_needed(None, None, None, None) is False
+    assert any("未超过对齐阈值" in message for message in harness.messages)
+
+
+def test_off_axis_deviation_at_the_threshold_still_plans_in_place():
+    harness = AlignmentHarness()
+    harness.yaw_change = math.radians(20.0)
+
+    assert harness._alignment_needed(None, None, None, None) is False
+
+
+def test_large_off_axis_deviation_aligns_before_planning():
+    harness = AlignmentHarness()
+    harness.yaw_change = math.radians(30.0)
+
+    assert harness._alignment_needed(None, None, None, None) is True
+    assert any("先做底盘二次定位对齐" in message for message in harness.messages)
+
+
+def test_unreachable_docking_pose_does_not_block_in_place_planning():
+    harness = AlignmentHarness()
+    harness.approach_error = ReachabilityFailure(
+        "no safe base approach is inside the arm workspace"
+    )
+
+    assert harness._alignment_needed(None, None, None, None) is False
+    assert any("先在原地尝试抓取规划" in message for message in harness.messages)
+
+
+def test_disabled_docking_never_aligns_before_planning():
+    harness = AlignmentHarness()
+    harness.base_motion_allowed = False
+    harness.yaw_change = math.radians(80.0)
+
+    assert harness._alignment_needed(None, None, None, None) is False
+
+
+def test_off_axis_target_docks_before_the_first_plan():
+    harness = ReachRecoveryHarness()
+    harness.alignment_needed = True
+
+    detected, plan = harness._acquire_grasp_plan(
+        None, None, None, None, None
+    )
+
+    assert harness.plans == 1
+    assert harness.repositions == [None]
+    assert harness.backoffs == []
+    assert plan == "plan-for-docked@preferred"
+
+
+def test_off_axis_alignment_then_reach_failure_still_backs_off():
+    """Alignment counts as the secondary docking, so only recovery is left."""
+
+    harness = ReachRecoveryHarness()
+    harness.alignment_needed = True
+    harness.plan_errors = [
+        ReachabilityFailure("still outside horizontal arm reach"),
+        None,
+    ]
+
+    detected, plan = harness._acquire_grasp_plan(
+        None, None, None, None, None
+    )
+
+    assert harness.backoffs == [pytest.approx(0.15)]
+    assert harness.repositions == [None, pytest.approx(0.48)]
+    assert detected == "docked@0.480"
+    assert plan == "plan-for-docked@0.480"

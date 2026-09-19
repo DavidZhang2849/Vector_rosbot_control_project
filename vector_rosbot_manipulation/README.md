@@ -136,15 +136,45 @@ mesh 在运行时读取原始 COLLADA POSITION、单位、scale 和 SDF 局部�
 若物体超出桌面有效区、夹爪宽度不足、IK 不可达或 MoveIt 规划失败，仍会安全返回
 `无法完成规划`。
 
-实际执行（`execute=true`）时，节点会在最后餐厅航点基础上按所选物体做一次局部
-底盘修正。它保持最后航点所在的同一桌边，只沿桌边对齐物体并朝向物体，不会绕到
-另一侧破坏“物体正对机器人”的抓取假设。默认底盘中心始终位于桌面 footprint 外
-`0.50 m`；该值大于当前 Nav2 的 `robot_radius=0.40 m` 加
-`footprint_padding=0.05 m`，并限制最多移动 `0.80 m`。候选位姿先通过解析 IK 的
-完整接近/抬升检查；底盘导航时机械臂必须保持 folded，Nav2 成功且底盘停稳后才按
-新 TF 重建桌面并重新读取 YOLO。随后仍须通过 MoveIt 的 expanded、接近、抬升和
-折叠全路径预规划，因而底盘到位但 expanded 与桌面碰撞时不会执行机械臂动作。
-`--plan-only` 不移动底盘，只验证当前位置的抓取规划。
+**底盘只在抓取规划需要时才移动。** `execute=true` 时的顺序是：
+
+1. **偏轴超阈值 → 先对齐**。节点先算出物体对齐位姿并比较当前朝向的偏轴角；超过
+   `base_reposition_align_yaw_threshold`（默认 **20°**）时，先做一次对齐用二次定位，
+   再在原地规划。小角度偏轴由 joint1 补偿即可，不值得为它移动底盘；超过 20° 后
+   catalogue 的 front-surface 深度假设和桌沿间距都会明显变差。
+2. **原地规划**。偏轴未超阈值（或对齐后）在当前位置做完整抓取预规划；成功就直接
+   抓取，不再有额外底盘动作（日志会写明"原始位置即可完成抓取规划，直接抓取"）。
+3. **原地规划失败 → 底盘二次定位**（任何规划失败都算，包括可达性、MoveIt 碰撞、
+   关节限位等，因为这些都与底盘位姿相关）。定位保持最后航点所在的同一桌边，只沿
+   桌边对齐物体并朝向物体，不会绕到另一侧破坏"物体正对机器人"的抓取假设；底盘
+   中心位于桌面 footprint 外 `base_reposition_table_clearance`（默认 `0.50 m`，
+   大于 `robot_radius=0.40 m` 加 `footprint_padding=0.05 m`），且移动量受
+   `base_reposition_max_translation`（默认 `0.80 m`）限制。候选位姿先通过解析 IK
+   的完整接近/抬升检查；导航时机械臂保持 folded，Nav2 成功且底盘停稳后才按新 TF
+   重建桌面并重新读取 YOLO。
+4. **二次定位后仍因"可达性"失败 → 倒退 + 底盘三次定位**：先沿当前朝向后退出
+   `grasp_reach_backoff_distance`（默认 `0.15 m`，需小于
+   `base_reposition_max_translation`）重新获得助跑距离，再用**更近一档**的桌沿净距
+   重新靠近物体，重新读取稳定 YOLO 目标并重做规划；仍不可达则重复，最多
+   `grasp_reach_recovery_attempts`（默认 2）次，之后才报 `无法完成规划`。二次定位
+   后若失败原因**不是**可达性（例如 MoveIt 碰撞），则直接上报错误，不会继续倒退。
+   若第 1 步已经做过对齐，它就算作那次二次定位，此时可达性失败直接进入倒退+三次
+   定位，不会再对齐一次。
+
+第 1 步的对齐判定只做几何计算，不驱动底盘；若连安全对齐位姿都算不出来（例如所有
+净距候选都不可达），会记录警告并退回"先在原地规划"，不会因此直接放弃抓取。
+
+每一步都须通过 MoveIt 的 expanded、接近、抬升和折叠全路径预规划，因而底盘到位但
+expanded 与桌面碰撞时不会执行机械臂动作。净距在下探时按 `base_reposition_retry_step`
+（默认 `0.02 m`）逐级降低，绝不突破 `base_reposition_min_table_clearance`
+（默认 `0.46 m`，仍高于机器人半径加 padding）；每次拒绝都会记录是哪一档净距、
+因为什么原因。注意更近的位姿必然需要更长的行驶距离，因此
+`base_reposition_max_translation` 只在首选净距上检查：首选位姿一旦超出该上限，
+继续靠近只会更远。
+
+倒退与重新靠近都是正常 Nav2 目标（走全局规划与避障），机械臂保持 folded，移动后
+重建桌面并清空旧的检测样本。`execute=false`（`--plan-only`）或
+`base_reposition_enabled=false` 时不移动底盘，原地规划失败直接上报。
 
 ### 顶抓姿态：40°~60° 侧上方接近
 
@@ -170,6 +200,44 @@ mesh 在运行时读取原始 COLLADA POSITION、单位、scale 和 SDF 局部�
 `top_gripper_forward_overhang*sin(pitch) + top_gripper_half_height*cos(pitch)`，并额外
 保留 `top_table_clearance`，避免倾斜夹爪在接近或起吊时刮碰桌面。直线接近步长沿用
 `cartesian_step`。
+
+### 人为恢复命令：折叠机械臂并退回 dining_table_approach
+
+抓取中途失败（例如二次定位后规划失败、或抓取被中断）后，底盘可能停在桌边某个非航点
+位姿。此时在终端执行：
+
+```bash
+ros2 run vector_rosbot_manipulation recover_to_dining_table
+```
+
+命令按固定顺序做两件事，然后停下等待下一步指令：
+
+1. **先把机械臂折叠回 `folded`**（`folded_joint_positions`）。底盘移动前机械臂必须
+   收拢，否则会带着伸出的手臂行驶。折叠在桌沿碰撞约束下规划并执行；若 MoveIt 场景
+   里末端仍附着物体，命令**拒绝折叠**并报错退出，避免抱着一件物品折进机身。
+2. **底盘返回 `dining_table_approach`**：读取 `vector_rosbot_mapping` 的
+   `regions.yaml`，用该航点记录的**完整位置与四元数**下发 `/navigate_to_pose`
+   （不是只按 yaw 重建），到位后确认底盘停稳。超时由 `recovery_navigate_timeout`
+   （默认 `120 s`）控制，比局部二次定位的 `base_reposition_timeout` 更宽松。
+
+完成后日志给出 `恢复完成：机械臂已 folded，底盘已回到 'dining_table_approach'，
+等待下一步指令。`，进程以退出码 0 结束；机器人保持在该位姿空闲，等你在终端下发下一条
+命令（例如重新执行 `pick_object`）。
+
+可用参数：
+
+| 参数 | 说明 |
+|---|---|
+| `--waypoint NAME` | 要返回的航点名，默认 `dining_table_approach` |
+| `--regions-file PATH` | 指定 regions 文件，默认 mapping 包的 `config/regions.yaml` |
+| `--hold` | 恢复完成后节点保持运行（空闲等待），而不是退出；Ctrl+C 结束 |
+| `--ros-args -p ...` | 透传给节点；实机加 `-p use_sim_time:=false -p odom_topic:=/odometry/filtered` |
+
+退出码：`0` 成功，`2` 规划/航点读取失败（航点不存在、未 `verified`、坐标非法等），
+`3` 执行失败（MoveIt 折叠失败、Nav2 未接受或未成功），`130` 被用户中断。
+命令会强制 `execute:=true`（折叠需要 MoveIt 执行），因此不适用于 `--plan-only`。
+它以 `manual_minimal_pick` 节点名运行并复用同一份 `manipulation.yaml`，请在抓取
+进程结束后再执行，避免两个同名节点的参数/话题混在一起。
 
 ### 加长机械臂与解析模型一致性
 
@@ -216,6 +284,13 @@ ros2 run vector_rosbot_manipulation pick_object tomato_soup_can --plan-only
 超过 `lift_ceiling_z` 的最高可达位置，并额外保留 `0.01 m` 竖直安全余量，不会命令
 电机压在机械硬限位上。
 
+抬升要求同样分级处理：首选 `minimum_lift_distance`（默认 `0.05 m`）不可达时，
+`adaptive_grasp_recovery_enabled` 会把本次判定阈值降到解析模型给出的**实际最大
+安全高度**，并记录一条 `抬升高度优化` 日志；抬升轨迹本身仍走到该最大安全位姿。
+若可用高度连 `minimum_safe_lift_distance`（默认 `0.01 m`）都不到，则直接报
+`available lift ... below the hard safety minimum` 并安全返回，不会以“重试”名义
+放宽安全要求。
+
 ROSbot XL 的 `gripper_controller` 已启用 `allow_stalling`。执行抓取时，节点会在机械臂
 到达抓取位后临时把目标碰撞模型加入 MoveIt 场景，并以 `2 mm` 步长、每步至少
 `80 ms` 的节奏闭合。真实夹爪的 `dxl5` 还单独把
@@ -237,9 +312,25 @@ sensor，`vector_rosbot_simulation` 会加载 Contact system，并把结果桥�
 
 Gazebo 确认双侧实际接触后，再发送 `3 mm` 压紧行程；只有双侧接触保持至少 `1.2 s`、
 最近 `0.5 s` 的关节位置波动不超过 `0.2 mm`、实测位置仍比压力目标大至少 `0.5 mm`，
-且实测 prismatic joint effort 不低于 `1 N`，才开始抬升。该压力位置目标由
-`gripper_controller` 持续保持；抬升和返回期间仍实时检查双侧接触、位置误差和
-effort，失压超过 `0.35 s` 就取消运动，不会继续执行一次已经掉物的抓取。
+且实测 prismatic joint effort 不低于 `1 N`，才开始抬升。
+
+抓取验证通过并开始抬升后，夹持压力由 `gripper_pressure_hold_*` 保持：节点按
+`gripper_pressure_hold_period`（默认 `0.20 s`）把同一个已验证压力目标（位置 +
+`gripper_max_effort`）**持续重发**，直到本次抓取完整结束。单条 `GripperCommand` 只是
+位置请求，控制器一旦判定 `stalled` 或到达目标就可能不再施加保持力矩，表现为抬升中
+夹爪自行松开、物体掉落；周期重发使两指始终向中间压紧。压力保持可以关闭
+（`gripper_pressure_hold_enabled:=false`），但此时只剩最后一次闭合目标，抬升中失压
+风险回到原状。
+
+**抬升与放回期间不做任何夹持检测，也不允许中断。** 这一段轨迹一次提交后跑完，
+不再读接触、位置误差或 effort，因此不会因为瞬时失压取消运动。轨迹执行的等待上限
+也不再是固定的 `stage_timeout`：实际上限为 `max(stage_timeout, 轨迹规划时长 ×
+execution_timeout_scale)`（默认系数 `2.0`）。`velocity_scaling` 只有 `0.10`，
+抬升+返回的规划时长可能超过 30 s，按固定上限会在半空取消并停车。若轨迹执行本身
+失败（MoveIt 报错或超过该上限），节点**保持夹持压力和末端附着**并报错退出，绝不在
+空中张开夹爪丢件；此时也不会自动折叠（`_target_attached` 未清除），便于人工介入。
+只有在抓取验证失败、或抬升前的 `carry` 规划失败（此时仍在桌面高度）时才会松爪。
+松开前会先停止压力保持线程，避免重发与松开命令互相竞争。
 
 控制器的 `stalled` 会记录到日志，但不再作为压力证据；action 结果中的 `effort` 是
 请求上限，实际验证读取 `/joint_states` 的关节 effort。实机没有 Gazebo contact topic

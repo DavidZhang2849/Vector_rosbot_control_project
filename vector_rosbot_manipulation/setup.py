@@ -37,6 +37,8 @@ setup(
             "manual_minimal_pick = "
             "vector_rosbot_manipulation.manual_minimal_pick:main",
             "pick_object = vector_rosbot_manipulation.pick_object:main",
+            "recover_to_dining_table = "
+            "vector_rosbot_manipulation.manual_recovery:main",
             "inspect_grasp_object = "
             "vector_rosbot_manipulation.object_catalog:main",
             "inspect_planning_scene = "
