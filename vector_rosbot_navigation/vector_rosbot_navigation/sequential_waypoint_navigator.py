@@ -8,10 +8,17 @@ the old per-waypoint open/close behaviour.
 The navigation order comes from ``vector_rosbot_mapping/config/regions.yaml``:
 every region with ``verified: true`` and ``navigate`` not false is visited in
 file order. The ``route`` parameter may override that with an explicit subset.
+
+A region may list ``extra_orientations``. Those are extra views from the same
+(x, y): after the first dwell the node rotates in place to each absolute heading
+(via the Nav2 ``/spin`` action, using TF for the current yaw) and dwells again,
+so several same-position scan headings stay one navigation waypoint instead of a
+degenerate chain of goal poses.
 """
 
+import math
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import rclpy
 import yaml
@@ -25,8 +32,21 @@ from rclpy.duration import Duration
 from rclpy.node import Node
 from rclpy.parameter import Parameter
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+from rclpy.time import Time
 from std_msgs.msg import String
 from std_srvs.srv import SetBool
+from tf2_ros import Buffer, TransformListener
+
+
+def yaw_from_quaternion(orientation: Sequence[float]) -> float:
+    """Planar yaw (rad) about z for a unit quaternion."""
+    x, y, z, w = (float(value) for value in orientation)
+    return math.atan2(2.0 * (w * z + x * y), 1.0 - 2.0 * (y * y + z * z))
+
+
+def normalize_angle(angle: float) -> float:
+    """Wrap an angle to (-pi, pi]."""
+    return math.atan2(math.sin(angle), math.cos(angle))
 
 
 def load_verified_route(
@@ -40,6 +60,10 @@ def load_verified_route(
     never driven to, while setting ``verified: false`` temporarily disables a
     pose.  A non-empty ``route`` is an explicit subset and is validated the same
     way.
+
+    A region may carry ``extra_orientations``: additional quaternions observed
+    in place after the first dwell, so several views that share one (x, y) stay
+    a single navigation waypoint.
     """
     try:
         data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
@@ -92,9 +116,37 @@ def load_verified_route(
             raise ValueError(
                 f"Region '{name}' quaternion norm is {quaternion_norm:.6f}, not 1"
             )
+
+        extras = region.get("extra_orientations", []) or []
+        if not isinstance(extras, list):
+            raise ValueError(
+                f"Region '{name}' extra_orientations must be a list"
+            )
+        extra_orientations = []
+        for index, extra in enumerate(extras):
+            if not isinstance(extra, (list, tuple)) or len(extra) != 4:
+                raise ValueError(
+                    f"Region '{name}' extra_orientations[{index}] is not a "
+                    "quaternion"
+                )
+            try:
+                extra = [float(value) for value in extra]
+            except (TypeError, ValueError) as error:
+                raise ValueError(
+                    f"Region '{name}' extra_orientations[{index}] is not numeric"
+                ) from error
+            extra_norm = sum(value * value for value in extra) ** 0.5
+            if abs(extra_norm - 1.0) > 1e-3:
+                raise ValueError(
+                    f"Region '{name}' extra_orientations[{index}] quaternion "
+                    f"norm is {extra_norm:.6f}, not 1"
+                )
+            extra_orientations.append(extra)
+
         selected[name] = {
             "position": position,
             "orientation": orientation,
+            "extra_orientations": extra_orientations,
         }
 
     return frame_id, selected
@@ -111,6 +163,7 @@ class SequentialWaypointNavigator(Node):
     WAITING_FOR_NAV2 = "waiting_for_nav2"
     SENDING = "sending"
     NAVIGATING = "navigating"
+    ROTATING = "rotating"
     RECOVERING = "recovering"
     ENABLING_CAMERA = "enabling_camera"
     DWELLING = "dwelling"
@@ -139,13 +192,19 @@ class SequentialWaypointNavigator(Node):
         self.declare_parameter("nav2_state_service", "/bt_navigator/get_state")
         self.declare_parameter("maximum_goal_retries", 5)
         # A failed NavigateToPose result runs at most this many clearing
-        # rotations; rejection retries while Nav2 activates are counted
-        # separately so they cannot silently consume the rotation budget.
-        self.declare_parameter("recovery_max_retries", 3)
+        # rotations before the waypoint is skipped; rejection retries while
+        # Nav2 activates are counted separately so they cannot silently
+        # consume the rotation budget.
+        self.declare_parameter("recovery_max_retries", 1)
         self.declare_parameter("recovery_spin_enabled", True)
         self.declare_parameter("recovery_spin_action", "/spin")
         self.declare_parameter("recovery_spin_yaw", 3.141592653589793)
         self.declare_parameter("recovery_spin_timeout", 20.0)
+        # An unreachable waypoint must not end the inspection route: after its
+        # clearing rotation fails, move on to the next one.
+        self.declare_parameter("skip_unreachable_waypoints", True)
+        # Same /spin server, but for the in-place headings of a merged waypoint.
+        self.declare_parameter("sweep_spin_timeout", 20.0)
 
         configured_path = str(self.get_parameter("regions_file").value)
         if configured_path:
@@ -179,6 +238,12 @@ class SequentialWaypointNavigator(Node):
         self.recovery_spin_timeout = max(
             0.1, float(self.get_parameter("recovery_spin_timeout").value)
         )
+        self.skip_unreachable_waypoints = bool(
+            self.get_parameter("skip_unreachable_waypoints").value
+        )
+        self.sweep_spin_timeout = max(
+            0.1, float(self.get_parameter("sweep_spin_timeout").value)
+        )
         status_qos = QoSProfile(
             depth=1,
             reliability=ReliabilityPolicy.RELIABLE,
@@ -196,6 +261,9 @@ class SequentialWaypointNavigator(Node):
             self.get_parameter("recovery_spin_action").value
         )
         self.spin_client = ActionClient(self, Spin, self.recovery_spin_action)
+        # Absolute sweep headings need the robot's real yaw in the map frame.
+        self.tf_buffer = Buffer()
+        self.tf_listener = TransformListener(self.tf_buffer, self)
         self.perception_client = self.create_client(
             SetBool,
             str(self.get_parameter("perception_enable_service").value),
@@ -214,6 +282,10 @@ class SequentialWaypointNavigator(Node):
         self.goal_retries = 0
         self.recovery_attempts = 0
         self.recovery_goal = None
+        self.sweep_index = 0
+        self.sweep_goal = None
+        self._commanded_yaw = 0.0
+        self.skipped_waypoints: List[str] = []
         self._last_navigation_failure = ""
         self._nav2_active = False
         self._nav2_state_pending = False
@@ -289,11 +361,7 @@ class SequentialWaypointNavigator(Node):
 
         elapsed = (self.get_clock().now() - self.arrived_at).nanoseconds / 1e9
         if elapsed >= self.wait_seconds:
-            if self.manage_camera:
-                self.state = self.DISABLING_CAMERA
-                self._set_camera(False, self._camera_disabled)
-            else:
-                self._advance()
+            self._complete_dwell()
 
     def _send_current_goal(self) -> None:
         name = self.route[self.current_index]
@@ -376,6 +444,10 @@ class SequentialWaypointNavigator(Node):
 
         self.goal_retries = 0
         self.recovery_attempts = 0
+        self.sweep_index = 0
+        self._commanded_yaw = yaw_from_quaternion(
+            self.regions[name]["orientation"]
+        )
         self._publish_status("arrived", name)
         if self.manage_camera:
             self.state = self.ENABLING_CAMERA
@@ -398,18 +470,20 @@ class SequentialWaypointNavigator(Node):
         self.active_goal = None
         self._last_navigation_failure = detail
         if self.recovery_attempts >= self.recovery_max_retries:
-            self._fail(
+            self._give_up_on_waypoint(
                 f"{detail} Recovery exhausted after {self.recovery_attempts} "
-                "rotation/replan attempts."
+                "rotation/replan attempt(s)."
             )
             return
         if not self.recovery_spin_enabled:
-            self._fail(detail)
+            self._give_up_on_waypoint(detail)
             return
         if self.recovery_spin_yaw <= 0.0:
             self._fail("recovery_spin_yaw must be positive")
             return
         if not self.spin_client.wait_for_server(timeout_sec=2.0):
+            # A missing recovery server is broken infrastructure, not an
+            # unreachable waypoint: skipping cannot repair it.
             self._fail(
                 f"{detail} Nav2 {self.recovery_spin_action} recovery server "
                 "is unavailable."
@@ -463,7 +537,9 @@ class SequentialWaypointNavigator(Node):
             return
         self.recovery_goal = None
         if wrapped_result.status != GoalStatus.STATUS_SUCCEEDED:
-            self._fail(
+            # The clearing rotation itself could not be completed, so this
+            # waypoint is treated exactly like a failed replan.
+            self._give_up_on_waypoint(
                 f"Rotation recovery for '{name}' ended with status "
                 f"{wrapped_result.status}; original failure: "
                 f"{self._last_navigation_failure}"
@@ -475,6 +551,185 @@ class SequentialWaypointNavigator(Node):
         self._publish_status("retrying", name)
         self._send_current_goal()
 
+    def _give_up_on_waypoint(self, detail: str) -> None:
+        """Skip an unreachable waypoint, or stop the route when disabled."""
+
+        if not self.skip_unreachable_waypoints:
+            self._fail(detail)
+            return
+        self._skip_current_waypoint(detail)
+
+    def _skip_current_waypoint(self, detail: str) -> None:
+        """Continue with the next waypoint after this one proved unreachable.
+
+        The route keeps going until some waypoint can actually be planned and
+        reached.  A skipped waypoint publishes ``skipped:<name>`` instead of
+        ``observation_complete:<name>``: it was never observed, so scoring must
+        not freeze a snapshot at an unvisited pose.
+        """
+
+        name = self.route[self.current_index]
+        self.skipped_waypoints.append(name)
+        self.goal_retries = 0
+        self.recovery_attempts = 0
+        self.sweep_index = 0
+        self.arrived_at = None
+        self.active_goal = None
+        self.recovery_goal = None
+        self._last_navigation_failure = ""
+        self.get_logger().warning(
+            f"Waypoint '{name}' is unreachable and will be skipped: {detail}"
+        )
+        self._publish_status("skipped", name)
+        self.current_index += 1
+        if self.current_index >= len(self.route):
+            self._finish_route()
+            return
+        next_name = self.route[self.current_index]
+        self.get_logger().info(
+            f"Continuing to next waypoint {self.current_index + 1}/"
+            f"{len(self.route)}: '{next_name}'."
+        )
+        self._send_current_goal()
+
+    def _finish_route(self) -> None:
+        """Report the terminal state once the last waypoint is consumed."""
+
+        skipped = self.skipped_waypoints
+        if skipped and len(skipped) >= len(self.route):
+            message = (
+                "No waypoint on the route could be reached; skipped all "
+                f"{len(self.route)}: " + ", ".join(skipped)
+            )
+            self.state = self.ERROR
+            self.get_logger().error(message)
+            self._publish_status("error", message)
+            return
+        self.state = self.COMPLETE
+        if skipped:
+            self.get_logger().warning(
+                f"Route finished after skipping {len(skipped)}/"
+                f"{len(self.route)} waypoints: " + ", ".join(skipped)
+            )
+        else:
+            self.get_logger().info("All route waypoints completed.")
+        self._publish_status("complete", self.route[-1])
+
+    def _complete_dwell(self) -> None:
+        """End the current heading's dwell, then sweep on or move on.
+
+        A region with ``extra_orientations`` is one concrete navigation waypoint
+        but several observation headings: after each dwell the robot rotates in
+        place to the next absolute heading and waits again.  Only when the last
+        heading is done does the sequence advance, so a same-(x, y) group never
+        becomes a chain of degenerate NavigateToPose goals.
+        """
+        name = self.route[self.current_index]
+        extras = self.regions[name].get("extra_orientations", [])
+        self.arrived_at = None
+        if self.sweep_index < len(extras):
+            # Every heading owns its own observation window, so the scoring node
+            # still sees one observation_complete per view.
+            self._publish_status("observation_complete", name)
+            orientation = extras[self.sweep_index]
+            self.sweep_index += 1
+            self._start_sweep_rotation(orientation)
+            return
+        if self.manage_camera:
+            self.state = self.DISABLING_CAMERA
+            self._set_camera(False, self._camera_disabled)
+        else:
+            self._advance()
+
+    def _current_yaw(self) -> Optional[float]:
+        """Robot yaw in the map frame from TF, or None when TF is not ready."""
+        try:
+            transform = self.tf_buffer.lookup_transform(
+                self.frame_id, "base_link", Time()
+            )
+        except Exception:  # buffer not filled yet or frame not published
+            return None
+        rotation = transform.transform.rotation
+        return yaw_from_quaternion(
+            [rotation.x, rotation.y, rotation.z, rotation.w]
+        )
+
+    def _start_sweep_rotation(self, orientation: List[float]) -> None:
+        name = self.route[self.current_index]
+        total = len(self.regions[name].get("extra_orientations", []))
+        target_yaw = yaw_from_quaternion(orientation)
+        current_yaw = self._current_yaw()
+        if current_yaw is None:
+            # TF not ready: fall back to the last commanded heading.
+            current_yaw = self._commanded_yaw
+        delta = normalize_angle(target_yaw - current_yaw)
+        if abs(delta) < 1e-3:
+            self._commanded_yaw = target_yaw
+            self.arrived_at = self.get_clock().now()
+            self.state = self.DWELLING
+            return
+        if not self.spin_client.wait_for_server(timeout_sec=2.0):
+            self._fail(
+                f"Cannot rotate '{name}' to sweep heading "
+                f"{self.sweep_index}/{total}: {self.recovery_spin_action} "
+                "server is unavailable."
+            )
+            return
+        goal = Spin.Goal()
+        goal.target_yaw = delta
+        goal.time_allowance = Duration(
+            seconds=self.sweep_spin_timeout
+        ).to_msg()
+        self.state = self.ROTATING
+        self.get_logger().info(
+            f"At '{name}': rotating {math.degrees(delta):+.1f} deg in place to "
+            f"sweep heading {self.sweep_index}/{total} "
+            f"(absolute yaw {math.degrees(target_yaw):+.1f} deg)."
+        )
+        self._publish_status(
+            "sweeping", f"{name}:heading {self.sweep_index}/{total}"
+        )
+        future = self.spin_client.send_goal_async(goal)
+        future.add_done_callback(self._sweep_goal_response)
+
+    def _sweep_goal_response(self, future) -> None:
+        name = self.route[self.current_index]
+        try:
+            handle = future.result()
+        except Exception as error:
+            self._fail(f"Could not start sweep rotation at '{name}': {error}")
+            return
+        if not handle.accepted:
+            self._fail(f"Nav2 rejected the sweep rotation at '{name}'.")
+            return
+        self.sweep_goal = handle
+        result_future = handle.get_result_async()
+        result_future.add_done_callback(self._sweep_result)
+
+    def _sweep_result(self, future) -> None:
+        name = self.route[self.current_index]
+        self.sweep_goal = None
+        try:
+            wrapped_result = future.result()
+        except Exception as error:
+            self._fail(f"Sweep rotation at '{name}' failed: {error}")
+            return
+        if wrapped_result.status != GoalStatus.STATUS_SUCCEEDED:
+            self._fail(
+                f"Sweep rotation at '{name}' ended with status "
+                f"{wrapped_result.status}."
+            )
+            return
+        self._commanded_yaw = yaw_from_quaternion(
+            self.regions[name]["extra_orientations"][self.sweep_index - 1]
+        )
+        self.arrived_at = self.get_clock().now()
+        self.state = self.DWELLING
+        self.get_logger().info(
+            f"Sweep rotation at '{name}' complete; observing for "
+            f"{self.wait_seconds:.1f} s."
+        )
+
     def _advance(self) -> None:
         name = self.route[self.current_index]
         # Mark the exact end of this waypoint's dwell period. The scoring node
@@ -484,12 +739,11 @@ class SequentialWaypointNavigator(Node):
         self.current_index += 1
         self.arrived_at = None
         if self.current_index >= len(self.route):
-            self.state = self.COMPLETE
-            self.get_logger().info("All route waypoints completed.")
-            self._publish_status("complete", name)
+            self._finish_route()
         else:
             self.goal_retries = 0
             self.recovery_attempts = 0
+            self.sweep_index = 0
             self._send_current_goal()
 
     def _set_camera(self, enabled: bool, callback) -> None:
@@ -542,6 +796,7 @@ class SequentialWaypointNavigator(Node):
         )
         self.active_goal = None
         self.recovery_goal = None
+        self.sweep_goal = None
         self.state = self.ERROR
         if (
             self.manage_camera

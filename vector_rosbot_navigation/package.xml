@@ -25,6 +25,7 @@
   <exec_depend>rviz2</exec_depend>
   <exec_depend>std_msgs</exec_depend>
   <exec_depend>std_srvs</exec_depend>
+  <exec_depend>tf2_ros</exec_depend>
   <exec_depend>vector_rosbot_mapping</exec_depend>
   <exec_depend>vector_rosbot_base_control</exec_depend>
 

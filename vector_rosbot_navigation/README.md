@@ -180,13 +180,35 @@ ros2 topic pub --once /vector/navigation/request_region std_msgs/msg/String \
 `manage_camera` 默认为 `false`，因此目标成功后按 `wait_seconds` 等待；当前配置为
 2.0 秒，随后发送下一个目标，不执行其他到点操作。
 
-导航失败时不立即停止：先调用 Nav2 `behavior_server` 的 `/spin`
+同一位置的多朝向用 `extra_orientations` 表示（见
+`vector_rosbot_mapping/README.md`）。到达并停留 `wait_seconds` 后，节点用同一个
+Nav2 `/spin` 服务器原地转到每个额外朝向：先用 TF 的 `map → base_link` 求当前 yaw，
+再以增量转到该绝对朝向，因此不会依赖“同位置再发一个 NavigateToPose”。每个朝向同样
+停留 `wait_seconds`，期间发布 `sweeping:<航点名>:heading <n>/<m>`，且每个朝向各发
+一次 `observation_complete:<航点名>`；全部结束后才发下一个目标。单个旋转的超时由
+`sweep_spin_timeout` 控制。
+
+导航失败时不会立即结束巡检：先调用 Nav2 `behavior_server` 的 `/spin`
 （`recovery_spin_action`）原地旋转清障，成功后把**同一个**航点作为新目标重新提交，
 强制全局重新规划。旋转方向逐次交替（+yaw / −yaw），次数由
-`recovery_max_retries` 限制；用尽后序列进入 `error`，不跳过失败点。只有
-`STATUS_ABORTED` 等真实失败才触发恢复，被取消的目标直接报错，避免恢复动作对抗
+`recovery_max_retries` 限制（默认 `1`，即每个航点只做一次旋转清障）。
+
+若清障后重新提交的目标**仍然**失败（或清障旋转本身失败），该航点会被**跳过**，
+序列继续规划下一个航点，并以同样的方式继续往后，直到某个航点能成功规划并到达；
+`skip_unreachable_waypoints:=false` 可恢复“失败即停在 `error`”的旧行为。跳过的
+航点只发布 `skipped:<航点名>`，**不会**发布 `observation_complete:<航点名>`——
+它从未被到达和观察，评分节点不应在未访问的位姿冻结快照。
+
+被跳过的航点会记录在日志和终态里：如果路线走完但跳过了若干航点，仍发布
+`complete`（首个字段不变，`answer_trigger` 据此释放答案），并额外用 warning 列出
+被跳过的航点；如果**所有**航点都无法到达，则发布 `error`，不会谎报完成。注意若
+评分冻结航点（默认 `living_room_scantable_4.2`）本身被跳过，`score_objects` 会按
+既有逻辑报“导航已结束但没有收到观察结束状态”并以退出码 4 结束。
+
+只有 `STATUS_ABORTED` 等真实失败才触发恢复，被取消的目标直接报错，避免恢复动作对抗
 取消指令。启动阶段 Nav2 尚未 `active` 而拒绝目标是另一类重试，由
-`maximum_goal_retries` 单独计数，不会消耗旋转预算。
+`maximum_goal_retries` 单独计数，不会消耗旋转预算；`/spin` 服务器完全不可用属于
+恢复链路故障而非航点不可达，仍然直接报 `error`，不会把整条路线逐个跳过。
 
 每个航点的等待结束时会在 `/vector/navigation/sequence_status` 发布
 `observation_complete:<航点名>`。自动评分默认使用
@@ -208,8 +230,9 @@ ros2 topic echo /vector/navigation/sequence_status
 ```
 
 状态依次为 `ready`、`started`、`arrived`，失败重试期间还会出现
-`recovering:<航点名>:rotation <n>/<上限>` 和 `retrying:<航点名>`，完成全部九点后为
-`complete`，重试用尽为 `error`。仅当显式设置 `manage_camera:=true` 时，到点期间
+`recovering:<航点名>:rotation <n>/<上限>` 和 `retrying:<航点名>`，航点被放弃时出现
+`skipped:<航点名>`，走完全部航点后为 `complete`（跳过若干航点时同样为 `complete`），
+所有航点都无法到达时为 `error`。仅当显式设置 `manage_camera:=true` 时，到点期间
 才会发布 `camera_on` 和 `camera_off`。完整仿真、视觉和导航可用
 统一入口启动：
 

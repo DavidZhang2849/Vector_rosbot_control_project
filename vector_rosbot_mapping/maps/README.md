@@ -22,7 +22,8 @@ ros2 run nav2_map_server map_saver_cli -f competition_map
 
 `regions_waypoints.png` 是 `../config/regions.yaml` 中全部巡检航点的位置与朝向
 示意图：编号圆点为 `verified: true` 且 `navigate != false` 的航点（顺序、坐标、
-yaw 均取自该文件），箭头指向到达后的正前方；`start` 标注为起点标记、不参与巡检。
+yaw 均取自该文件），实线箭头指向到达后的正前方，虚线箭头是到达停留后原地转向的
+额外朝向（`extra_orientations`）；`start` 标注为起点标记、不参与巡检。
 改动航点后重新生成：
 
 ```bash

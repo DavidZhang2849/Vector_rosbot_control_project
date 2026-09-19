@@ -205,23 +205,29 @@ def main() -> int:
     for index, name in enumerate(names):
         region = regions[name]
         x, y = (float(v) for v in region["position"][:2])
-        yaw = yaw_from_quaternion(region["orientation"])
         color = WAYPOINT_COLORS[index % len(WAYPOINT_COLORS)]
-
-        dx = arrow_length * math.cos(yaw)
-        dy = arrow_length * math.sin(yaw)
-        ax.annotate(
-            "",
-            xy=(x + dx, y + dy),
-            xytext=(x, y),
-            arrowprops=dict(
-                arrowstyle="-|>",
-                color=color,
-                linewidth=2.2,
-                mutation_scale=16,
-            ),
-            zorder=6,
+        headings = [region["orientation"]] + list(
+            region.get("extra_orientations", [])
         )
+
+        for heading_index, orientation in enumerate(headings):
+            yaw = yaw_from_quaternion(orientation)
+            dx = arrow_length * math.cos(yaw)
+            dy = arrow_length * math.sin(yaw)
+            ax.annotate(
+                "",
+                xy=(x + dx, y + dy),
+                xytext=(x, y),
+                arrowprops=dict(
+                    arrowstyle="-|>",
+                    color=color,
+                    linewidth=2.2 if heading_index == 0 else 1.5,
+                    linestyle="solid" if heading_index == 0 else "dashed",
+                    mutation_scale=16,
+                    alpha=1.0 if heading_index == 0 else 0.8,
+                ),
+                zorder=6,
+            )
         ax.scatter(
             [x],
             [y],
@@ -264,7 +270,7 @@ def main() -> int:
 
     legend_ax.set_title("航点清单", fontsize=13, loc="left", pad=12)
     top = 0.94
-    step = 0.098
+    step = 0.09
     for index, name in enumerate(names):
         region = regions[name]
         x, y = (float(v) for v in region["position"][:2])
@@ -293,10 +299,14 @@ def main() -> int:
             va="center",
             color="#111111",
         )
+        extra = region.get("extra_orientations", [])
+        detail = f"位置 ({x:+.3f}, {y:+.3f}) m    朝向 yaw = {yaw:+.1f}°"
+        if extra:
+            detail += f"    另 {len(extra)} 个原地朝向"
         legend_ax.text(
             0.11,
             row - 0.022,
-            f"位置 ({x:+.3f}, {y:+.3f}) m    朝向 yaw = {yaw:+.1f}°",
+            detail,
             fontsize=9,
             va="center",
             color="#444444",
@@ -306,21 +316,21 @@ def main() -> int:
     legend_ax.set_ylim(0.0, 1.0)
     legend_ax.text(
         0.02,
-        top - len(names) * step - 0.02,
-        "○ 圆点：目标位置    → 箭头：目标朝向（yaw）",
+        0.14,
+        "实线箭头=到达朝向；虚线箭头=停留后原地转向的额外朝向",
         fontsize=9,
         color="#444444",
     )
     legend_ax.text(
         0.02,
-        top - len(names) * step - 0.09,
+        0.09,
         "× start：起点标记，navigate: false，不参与巡检",
         fontsize=9,
         color="#444444",
     )
     legend_ax.text(
         0.02,
-        0.02,
+        0.03,
         f"map 范围：x=[{origin_x:.2f}, {origin_x + width * resolution:.2f}] m，"
         f"y=[{origin_y:.2f}, {origin_y + height * resolution:.2f}] m",
         fontsize=9,

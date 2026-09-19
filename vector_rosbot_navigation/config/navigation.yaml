@@ -18,17 +18,25 @@ sequential_waypoint_navigator:
     status_topic: /vector/navigation/sequence_status
     perception_enable_service: /vector/perception/set_enabled
     wait_seconds: 2.0
-    # A failed NavigateToPose triggers a bounded in-place sensor sweep.  The
-    # same waypoint is then sent as a new goal, forcing a fresh global plan.
+    # A failed NavigateToPose triggers an in-place clearing rotation, then the
+    # same waypoint is sent as a new goal, forcing a fresh global plan.
     # maximum_goal_retries bounds only the startup race where Nav2 rejects a
     # goal before bt_navigator is ACTIVE; recovery_max_retries bounds the
     # rotation/replan cycles and is never consumed by those rejections.
     maximum_goal_retries: 3
-    recovery_max_retries: 3
+    recovery_max_retries: 1
+    # One clearing rotation per waypoint is the requested behaviour: if the
+    # replan after that rotation still fails, skip the waypoint and continue
+    # with the next one instead of ending the inspection route.
+    skip_unreachable_waypoints: true
     recovery_spin_enabled: true
     recovery_spin_action: /spin
     recovery_spin_yaw: 3.141592653589793
     recovery_spin_timeout: 20.0
+    # One merged waypoint can carry several scan headings (regions.yaml
+    # extra_orientations). The node rotates in place to each absolute heading on
+    # the same /spin server, then waits wait_seconds again before rotating on.
+    sweep_spin_timeout: 20.0
     # Empty route = the sequential navigator visits every verified region in
     # vector_rosbot_mapping/config/regions.yaml, in file order (start carries
     # navigate: false and is skipped). A non-empty list restricts the run to

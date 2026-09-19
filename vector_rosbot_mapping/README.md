@@ -47,4 +47,25 @@ python3 src/vector_rosbot_control_project/scripts/adjust_regions_clearance.py --
 位姿），`navigate: false` 使它不参与巡检。`maps/regions_waypoints.png` 是当前全部
 巡检航点的位置与朝向示意图。
 
+## 同一位置的多朝向（extra_orientations）
+
+`living_room_scantable_1.1/1.2/1.3` 原本是同一 `(x, y)`、三个不同朝向的扫描位。
+Nav2 对“同位置只换朝向”的连续目标会得到退化路径，不能可靠地原地转向，因此它们被
+合并为**一个航点**：原 `1.1` 的 `position`/`orientation` 作为到达位姿，另外两个
+朝向放进 `extra_orientations`：
+
+```yaml
+  living_room_scantable_1.1:
+    position: [-3.0836358070373535, -1.115748643875122, 0.0]
+    orientation: [0.0, 0.0, -0.2556668909698963, 0.966764935680741]  # 原 1.1
+    extra_orientations:                                              # 原 1.2、1.3
+      - [0.0, 0.0, 0.012475463759683838, 0.9999221783738876]
+      - [0.0, 0.0, 0.3361743674765224, 0.9417997635653558]
+    verified: true
+```
+
+到达该点并停留 `wait_seconds` 后，机器人原地依次转到每个 `extra_orientations` 的
+绝对朝向，每个朝向同样停留 `wait_seconds`，全部结束后才前往下一个航点（`2.1`）。
+顺序巡检计数里它只算 1 个航点。
+
 

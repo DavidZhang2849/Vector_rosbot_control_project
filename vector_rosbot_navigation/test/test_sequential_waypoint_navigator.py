@@ -12,6 +12,8 @@ from vector_rosbot_navigation.sequential_waypoint_navigator import (
     SequentialWaypointNavigator,
     load_verified_route,
     nonnegative_wait_seconds,
+    normalize_angle,
+    yaw_from_quaternion,
 )
 
 
@@ -94,6 +96,71 @@ def test_advance_publishes_observation_complete_before_next_goal():
             ("observation_complete", "living_room_scantable_4.2")
         ]
         assert node.route[node.current_index] == "dining_table_approach"
+    finally:
+        node.destroy_node()
+        rclpy.shutdown()
+
+
+def test_merged_waypoint_sweeps_extra_headings_before_advancing():
+    """1.1/1.2/1.3 share (x, y): one goal, in-place headings, then 2.1."""
+    rclpy.init()
+    node = SequentialWaypointNavigator()
+    published = []
+    spins = []
+    node._publish_status = lambda outcome, detail: published.append((outcome, detail))
+    node._send_current_goal = lambda: None
+    # No TF in a unit test: fall back to the last commanded heading.
+    node._current_yaw = lambda: None
+    node.spin_client.wait_for_server = lambda timeout_sec: True
+
+    def send_spin(goal):
+        spins.append(goal.target_yaw)
+        return ImmediateFuture(FakeGoalHandle(GoalStatus.STATUS_SUCCEEDED))
+
+    node.spin_client.send_goal_async = send_spin
+
+    name = "living_room_scantable_1.1"
+    extras = node.regions[name]["extra_orientations"]
+    assert node.route[0] == name
+    assert len(extras) == 2
+    primary_yaw = yaw_from_quaternion(node.regions[name]["orientation"])
+
+    try:
+        node.state = node.NAVIGATING
+        node._result(
+            ImmediateFuture(SimpleNamespace(status=GoalStatus.STATUS_SUCCEEDED))
+        )
+        assert node.state == node.DWELLING
+        assert node.sweep_index == 0
+
+        # First dwell: observe, then rotate in place to the second heading.
+        node._complete_dwell()
+        assert node.state == node.DWELLING  # immediate spin result
+        assert node.sweep_index == 1
+        assert spins == pytest.approx(
+            [normalize_angle(yaw_from_quaternion(extras[0]) - primary_yaw)]
+        )
+        assert node.route[node.current_index] == name
+
+        # Second dwell -> third heading, still the same navigation waypoint.
+        node._complete_dwell()
+        assert node.sweep_index == 2
+        assert spins[1] == pytest.approx(
+            normalize_angle(
+                yaw_from_quaternion(extras[1])
+                - yaw_from_quaternion(extras[0])
+            )
+        )
+        assert node.route[node.current_index] == name
+
+        # Third dwell -> only now advance to the next waypoint.
+        node._complete_dwell()
+        assert node.current_index == 1
+        assert node.route[node.current_index] == "living_room_scantable_2.1"
+
+        assert published.count(("observation_complete", name)) == 3
+        assert ("sweeping", f"{name}:heading 1/2") in published
+        assert ("sweeping", f"{name}:heading 2/2") in published
     finally:
         node.destroy_node()
         rclpy.shutdown()
@@ -214,34 +281,166 @@ def test_failed_navigation_spins_then_resends_the_same_waypoint():
         assert harness.node.recovery_attempts == 1
         assert harness.node.state == harness.node.RECOVERING
         waypoint = harness.node.route[0]
-        assert ("recovering", f"{waypoint}:rotation 1/3") in harness.statuses
+        assert ("recovering", f"{waypoint}:rotation 1/1") in harness.statuses
         assert harness.statuses[-1] == ("retrying", waypoint)
     finally:
         harness.close()
 
 
-def test_repeated_failures_alternate_rotation_and_stop_at_the_limit():
+def test_retry_failure_skips_to_the_next_waypoint():
+    """One clearing rotation, then a failed replan skips that waypoint."""
+
     harness = RecoveryHarness()
     try:
-        harness.node.state = harness.node.NAVIGATING
+        node = harness.node
+        node.state = node.NAVIGATING
+        harness.fail()
+        assert len(harness.spins) == 1
+        assert harness.resends == [node.route[0]]
+
+        harness.fail()
+
+        assert node.skipped_waypoints == [node.route[0]]
+        assert node.current_index == 1
+        assert harness.resends == [node.route[0], node.route[1]]
+        assert ("skipped", node.route[0]) in harness.statuses
+        assert node.state != node.ERROR
+    finally:
+        harness.close()
+
+
+def test_skips_repeat_until_a_waypoint_can_be_reached():
+    harness = RecoveryHarness()
+    try:
+        node = harness.node
+        node.state = node.NAVIGATING
+        for unused in range(2):
+            harness.fail()
+            harness.fail()
+
+        assert node.skipped_waypoints == node.route[:2]
+        assert node.current_index == 2
+
+        # The third waypoint plans and is reached, so the route continues from
+        # there instead of skipping anything else.
+        node._result(
+            ImmediateFuture(SimpleNamespace(status=GoalStatus.STATUS_SUCCEEDED))
+        )
+        assert node.state == node.DWELLING
+        assert harness.statuses[-1] == ("arrived", node.route[2])
+        assert node.recovery_attempts == 0
+        assert node.skipped_waypoints == node.route[:2]
+    finally:
+        harness.close()
+
+
+def test_skipped_waypoint_is_never_reported_as_observed():
+    harness = RecoveryHarness()
+    try:
+        node = harness.node
+        node.state = node.NAVIGATING
+        harness.fail()
+        harness.fail()
+
+        assert ("skipped", node.route[0]) in harness.statuses
+        assert not any(
+            outcome == "observation_complete"
+            for outcome, unused_detail in harness.statuses
+        )
+    finally:
+        harness.close()
+
+
+def test_rotation_direction_alternates_until_the_budget_is_spent():
+    harness = RecoveryHarness()
+    try:
+        node = harness.node
+        node.recovery_max_retries = 3
+        node.state = node.NAVIGATING
         for unused in range(3):
             harness.fail()
 
         assert [goal.target_yaw for goal in harness.spins] == pytest.approx(
             [math.pi, -math.pi, math.pi]
         )
-        assert harness.node.recovery_attempts == 3
-        assert harness.node.state == harness.node.RECOVERING
+        assert node.recovery_attempts == 3
 
-        # A fourth failure must be refused instead of spinning again.
+        # The exhausted budget skips the waypoint instead of ending the route.
         harness.fail()
         assert len(harness.spins) == 3
-        assert harness.node.state == harness.node.ERROR
-        outcome, detail = harness.statuses[-1]
-        assert outcome == "error"
-        assert "Recovery exhausted after 3 rotation/replan attempts" in detail
+        assert node.skipped_waypoints == [node.route[0]]
+        assert node.current_index == 1
+        assert node.state != node.ERROR
     finally:
         harness.close()
+
+
+def test_skip_can_be_disabled_to_stop_the_route():
+    harness = RecoveryHarness()
+    try:
+        node = harness.node
+        node.skip_unreachable_waypoints = False
+        node.state = node.NAVIGATING
+        harness.fail()
+        harness.fail()
+
+        assert node.skipped_waypoints == []
+        assert node.current_index == 0
+        assert node.state == node.ERROR
+        assert harness.statuses[-1][0] == "error"
+        assert harness.resends == [node.route[0]]
+    finally:
+        harness.close()
+
+
+def test_all_waypoints_skipped_ends_the_route_with_an_error():
+    harness = RecoveryHarness()
+    try:
+        node = harness.node
+        node.state = node.NAVIGATING
+        for unused in range(len(node.route)):
+            harness.fail()
+            harness.fail()
+
+        assert node.skipped_waypoints == list(node.route)
+        assert node.state == node.ERROR
+        outcome, detail = harness.statuses[-1]
+        assert outcome == "error"
+        assert "No waypoint on the route could be reached" in detail
+    finally:
+        harness.close()
+
+
+def test_route_completes_after_an_earlier_waypoint_was_skipped():
+    harness = RecoveryHarness()
+    try:
+        node = harness.node
+        node.state = node.NAVIGATING
+        harness.fail()
+        harness.fail()
+        assert node.skipped_waypoints == [node.route[0]]
+
+        for unused in range(1, len(node.route)):
+            node._result(
+                ImmediateFuture(
+                    SimpleNamespace(status=GoalStatus.STATUS_SUCCEEDED)
+                )
+            )
+            node._advance()
+
+        assert node.state == node.COMPLETE
+        assert harness.statuses[-1] == ("complete", node.route[-1])
+        assert ("skipped", node.route[0]) in harness.statuses
+    finally:
+        harness.close()
+
+
+def test_config_skips_unreachable_waypoints_after_one_rotation():
+    config = yaml.safe_load(NAVIGATION_CONFIG.read_text(encoding="utf-8"))
+    parameters = config["sequential_waypoint_navigator"]["ros__parameters"]
+
+    assert parameters["recovery_max_retries"] == 1
+    assert parameters["skip_unreachable_waypoints"] is True
 
 
 def test_rejection_retries_do_not_consume_the_rotation_budget():
