@@ -43,6 +43,7 @@ from vector_rosbot_interfaces.msg import DetectedObjectArray
 
 from vector_rosbot_manipulation.grasp_kinematics import (
     ArmGeometry,
+    ArmReachError,
     GraspKinematicsError,
     JointSolution,
     error_code_names,
@@ -109,6 +110,21 @@ class BaseApproachPose:
     table_clearance: float
     object_distance: float
     translation: float
+
+
+@dataclass(frozen=True)
+class GraspPlan:
+    """Everything planned for one grasp cycle at the current base pose."""
+
+    mode: str
+    grasp: tuple[float, float, float]
+    planned_grasp: tuple[float, float, float]
+    approach: tuple[JointSolution, ...]
+    expand_plans: list[PlannedSegment]
+    approach_plans: list[PlannedSegment]
+    carry: tuple[JointSolution, ...]
+    fold_plans: list[PlannedSegment]
+    lift_z: float
 
 
 @dataclass(frozen=True)
@@ -409,6 +425,19 @@ def execution_timeout(
     if scale < 1.0:
         raise ValueError("execution timeout scale must be at least 1.0")
     return max(float(stage_timeout), float(planned_seconds) * float(scale))
+
+
+def reach_or_planning_failure(error: GraspKinematicsError) -> PlanningFailure:
+    """Classify a kinematics failure for the base re-approach recovery.
+
+    Only a genuine reach shortfall can be repaired by backing off and docking
+    again; an invalid step size or an unusable object model must stay a plain
+    planning failure so it is reported instead of driving the base around.
+    """
+
+    if isinstance(error, ArmReachError):
+        return ReachabilityFailure(str(error))
+    return PlanningFailure(str(error))
 
 
 def gazebo_collision_matches_model(collision_name: str, model_name: str) -> bool:
@@ -779,6 +808,12 @@ class ManualMinimalPick(Node):
             "base_reposition_min_table_clearance": 0.46,
             "base_reposition_retry_step": 0.02,
             "grasp_max_recovery_attempts": 3,
+            # The docked pose can still leave the refreshed target out of the
+            # arm workspace ("outside horizontal arm reach").  Each recovery
+            # backs straight off this far, then approaches the object again
+            # with the next closer clearance, until the grasp plans.
+            "grasp_reach_recovery_attempts": 2,
+            "grasp_reach_backoff_distance": 0.15,
             "base_reposition_max_translation": 0.80,
             "base_reposition_translation_tolerance": 0.05,
             "base_reposition_yaw_tolerance": math.radians(5.0),
@@ -1306,6 +1341,13 @@ class ManualMinimalPick(Node):
                 f"{wrapped.status}"
             )
 
+    def _base_reposition_allowed(self) -> bool:
+        """True when the docking pose may actually drive the base."""
+
+        return self.execute_enabled and bool(
+            self.get_parameter("base_reposition_enabled").value
+        )
+
     def _maybe_reposition_base(
         self,
         detected_target: DetectedTarget,
@@ -1314,10 +1356,9 @@ class ManualMinimalPick(Node):
         geometry,
         expanded: JointSolution,
         folded: JointSolution,
+        clearance_override: float | None = None,
     ) -> DetectedTarget:
-        if not self.execute_enabled or not bool(
-            self.get_parameter("base_reposition_enabled").value
-        ):
+        if not self._base_reposition_allowed():
             return detected_target
 
         frame_id = str(
@@ -1328,6 +1369,14 @@ class ManualMinimalPick(Node):
         clearance = float(
             self.get_parameter("base_reposition_table_clearance").value
         )
+        if clearance_override is not None:
+            # A reach recovery docks closer to the table than the preferred
+            # pose, still bounded by base_reposition_min_table_clearance below.
+            clearance = float(clearance_override)
+            self.get_logger().info(
+                f"抓取恢复：本次靠近使用桌沿净距 {clearance:.3f} m"
+                f"（首选 {float(self.get_parameter('base_reposition_table_clearance').value):.3f} m）。"
+            )
         minimum_clearance = float(
             self.get_parameter("base_reposition_min_table_clearance").value
         )
@@ -1852,7 +1901,7 @@ class ManualMinimalPick(Node):
                 lift_solutions.append(solution)
                 seed = solution.values
         except GraspKinematicsError as error:
-            raise PlanningFailure(str(error)) from error
+            raise reach_or_planning_failure(error) from error
         return self._finish_motion(
             approach_solutions, lift_solutions, grasp_solution, target, lift_z
         )
@@ -1931,10 +1980,12 @@ class ManualMinimalPick(Node):
             )
         if options:
             return options
-        raise PlanningFailure(
-            "no top grasp pose inside the arm workspace: "
-            f"{failure}"
-        )
+        detail = f"no top grasp pose inside the arm workspace: {failure}"
+        if isinstance(failure, (ArmReachError, ReachabilityFailure)):
+            # Every tried pitch was blocked by the workspace itself, so a
+            # nearer base pose is worth another attempt.
+            raise ReachabilityFailure(detail)
+        raise PlanningFailure(detail)
 
     def _select_top_motion(self, option: TopMotionOption, geometry) -> None:
         self._tool_pitch_used = option.tool_pitch
@@ -2988,6 +3039,200 @@ class ManualMinimalPick(Node):
         self._apply_scene(scene, "detach grasped object")
         self._target_attached = False
 
+    def _plan_grasp_cycle(
+        self,
+        detected_target: DetectedTarget,
+        resolved,
+        geometry,
+        expanded: JointSolution,
+        folded: JointSolution,
+    ) -> GraspPlan:
+        """Plan expand/approach/carry/fold for the current base pose."""
+
+        # Keep the arm folded while perception collects stable samples, then
+        # refresh the actual start state immediately before planning.
+        current = JointSolution(*self._wait_for_current_joints())
+        grasp = detected_target.grasp_position
+        mode = grasp_mode(resolved)
+        self._target = self._make_target_collision(
+            resolved, geometry, detected_target.object_center
+        )
+
+        self._add_table()
+        expand_plans = []
+        if not self._joint_pose_reached(current, expanded):
+            expand_plans = [self._plan("expand", expanded, current)]
+
+        if mode == "top":
+            options = self._top_motion_options(
+                grasp, resolved, geometry, expanded.values
+            )
+            option, approach_plans, fold_plans = self._preplan_top_options(
+                options, expanded, folded, geometry
+            )
+            approach, carry, lift_z = (
+                option.approach,
+                option.carry,
+                option.lift_z,
+            )
+        else:
+            approach, carry, lift_z = self._build_side_motion(
+                grasp, resolved, expanded.values
+            )
+            approach_plans = self._plan_chain("approach", approach, expanded)
+            self._plan_chain("carry_preflight", carry, approach[-1])
+            fold_plans = [self._plan("fold", folded, approach[-1])]
+
+        return GraspPlan(
+            mode=mode,
+            grasp=grasp,
+            planned_grasp=self._grasp_target_used or grasp,
+            approach=approach,
+            expand_plans=expand_plans,
+            approach_plans=approach_plans,
+            carry=carry,
+            fold_plans=fold_plans,
+            lift_z=lift_z,
+        )
+
+    def _acquire_grasp_plan(
+        self,
+        catalog,
+        resolved,
+        geometry,
+        expanded: JointSolution,
+        folded: JointSolution,
+    ) -> tuple[DetectedTarget, GraspPlan]:
+        """Dock, plan and, when out of reach, back off and dock again.
+
+        The docking can stop a few centimetres away from the commanded
+        object-aligned pose, so the refreshed target may still fall outside the
+        arm workspace even though the planned pose validated.  Each recovery
+        drives straight back for a fresh run-up and then approaches the object
+        again with the next closer docking clearance, until the plan succeeds or
+        the attempt budget is spent.
+        """
+
+        attempts = int(
+            self.get_parameter("grasp_reach_recovery_attempts").value
+        )
+        if attempts < 0:
+            raise PlanningFailure(
+                "grasp_reach_recovery_attempts cannot be negative"
+            )
+        backoff = float(
+            self.get_parameter("grasp_reach_backoff_distance").value
+        )
+        maximum_translation = float(
+            self.get_parameter("base_reposition_max_translation").value
+        )
+        if backoff <= 0.0 or backoff >= maximum_translation:
+            raise PlanningFailure(
+                "grasp_reach_backoff_distance must be positive and below "
+                "base_reposition_max_translation"
+            )
+        clearance_options = self._base_clearance_options()
+
+        detected_target = self._wait_for_named_target(
+            catalog, resolved, geometry
+        )
+        for attempt in range(attempts + 1):
+            clearance = clearance_options[
+                min(attempt, len(clearance_options) - 1)
+            ]
+            detected_target = self._maybe_reposition_base(
+                detected_target,
+                catalog,
+                resolved,
+                geometry,
+                expanded,
+                folded,
+                # The first attempt uses the configured preferred clearance.
+                clearance_override=None if attempt == 0 else clearance,
+            )
+            try:
+                plan = self._plan_grasp_cycle(
+                    detected_target, resolved, geometry, expanded, folded
+                )
+            except ReachabilityFailure as error:
+                if attempt >= attempts or not self._base_reposition_allowed():
+                    # Plan-only runs and disabled docking must never drive the
+                    # base, so the reach failure is reported as it stands.
+                    raise
+                self.get_logger().warning(
+                    f"抓取规划失败（{error}）；开始第 {attempt + 1}/{attempts} "
+                    f"次可达性恢复：先倒退 {backoff:.2f} m 重新起跑，再以桌沿净距 "
+                    f"{clearance_options[min(attempt + 1, len(clearance_options) - 1)]:.3f} "
+                    "m 靠近物体。"
+                )
+                detected_target = self._back_off_and_detect(
+                    catalog, resolved, geometry, folded, backoff
+                )
+            else:
+                return detected_target, plan
+        raise PlanningFailure("unreachable grasp recovery state")
+
+    def _base_clearance_options(self) -> list[float]:
+        try:
+            return base_clearance_candidates(
+                float(
+                    self.get_parameter("base_reposition_table_clearance").value
+                ),
+                float(
+                    self.get_parameter(
+                        "base_reposition_min_table_clearance"
+                    ).value
+                ),
+                float(self.get_parameter("base_reposition_retry_step").value),
+                int(self.get_parameter("grasp_max_recovery_attempts").value),
+            )
+        except ValueError as error:
+            raise PlanningFailure(str(error)) from error
+
+    def _back_off_and_detect(
+        self,
+        catalog,
+        resolved,
+        geometry,
+        folded: JointSolution,
+        distance: float,
+    ) -> DetectedTarget:
+        """Reverse away from the table, then re-read the target."""
+
+        frame_id = str(
+            self.get_parameter("base_reposition_frame").value
+        ).lstrip("/")
+        if not frame_id:
+            raise PlanningFailure("base_reposition_frame must not be empty")
+        base_x, base_y, unused_z, base_yaw = self._base_pose_in_frame(frame_id)
+        # Only x/y/yaw drive the goal; the clearance fields describe a docking
+        # pose and are unused by a straight retreat.
+        retreat = BaseApproachPose(
+            x=base_x - distance * math.cos(base_yaw),
+            y=base_y - distance * math.sin(base_yaw),
+            yaw=base_yaw,
+            table_side="",
+            table_clearance=0.0,
+            object_distance=0.0,
+            translation=distance,
+        )
+        self.get_logger().info(
+            f"抓取可达性恢复：底盘沿当前朝向后退出 {distance:.2f} m，"
+            "随后重新靠近物体。"
+        )
+        self._ensure_folded_for_base_reposition(
+            JointSolution(*self._wait_for_current_joints()), folded
+        )
+        # Nav2 owns obstacle avoidance while the base moves, so the table must
+        # not stay in MoveIt's scene with the old map -> base_link transform.
+        self._remove_table()
+        self._navigate_to_base_approach(retreat, frame_id)
+        self._wait_for_stopped_base()
+        with self._detection_condition:
+            self._detection_messages.clear()
+        self._table = self._table_collision()
+        return self._wait_for_named_target(catalog, resolved, geometry)
+
     def run_once(self) -> int:
         object_name = str(self.get_parameter("object_name").value).strip()
         if not object_name:
@@ -3017,55 +3262,18 @@ class ManualMinimalPick(Node):
         self._verify_arm_model(JointSolution(*self._wait_for_current_joints()))
         expanded = self._configured_joint_pose("expanded_joint_positions")
         folded = self._configured_joint_pose("folded_joint_positions")
-        detected_target = self._wait_for_named_target(
-            catalog, resolved, geometry
-        )
-        detected_target = self._maybe_reposition_base(
-            detected_target,
-            catalog,
-            resolved,
-            geometry,
-            expanded,
-            folded,
-        )
-        # Keep the arm folded while perception collects stable samples, then
-        # refresh the actual start state immediately before planning.
-        current = JointSolution(*self._wait_for_current_joints())
-        grasp = detected_target.grasp_position
-        mode = grasp_mode(resolved)
         self._gazebo_target_model_name = resolved.canonical_name
-        self._target = self._make_target_collision(
-            resolved, geometry, detected_target.object_center
+        detected_target, grasp_plan = self._acquire_grasp_plan(
+            catalog, resolved, geometry, expanded, folded
         )
-
-        self._add_table()
-        expand_plans = []
-        if not self._joint_pose_reached(current, expanded):
-            expand_plans = [self._plan("expand", expanded, current)]
-
-        if mode == "top":
-            options = self._top_motion_options(
-                grasp, resolved, geometry, expanded.values
-            )
-            option, approach_plans, fold_plans = self._preplan_top_options(
-                options, expanded, folded, geometry
-            )
-            approach, carry, lift_z = (
-                option.approach,
-                option.carry,
-                option.lift_z,
-            )
-        else:
-            approach, carry, lift_z = self._build_side_motion(
-                grasp, resolved, expanded.values
-            )
-            approach_plans = self._plan_chain("approach", approach, expanded)
-            grasp_solution = approach[-1]
-            self._plan_chain("carry_preflight", carry, grasp_solution)
-            fold_plans = [self._plan("fold", folded, grasp_solution)]
-
-        planned_grasp = self._grasp_target_used or grasp
-
+        mode = grasp_plan.mode
+        approach = grasp_plan.approach
+        carry = grasp_plan.carry
+        lift_z = grasp_plan.lift_z
+        planned_grasp = grasp_plan.planned_grasp
+        expand_plans = grasp_plan.expand_plans
+        approach_plans = grasp_plan.approach_plans
+        fold_plans = grasp_plan.fold_plans
         self.get_logger().info(
             f"Target {resolved.canonical_name} ({detected_target.tracking_id}, "
             f"confidence={detected_target.confidence:.3f}): YOLO surface="

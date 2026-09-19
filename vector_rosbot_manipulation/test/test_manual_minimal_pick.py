@@ -13,6 +13,8 @@ from vector_rosbot_interfaces.msg import DetectedObject, DetectedObjectArray
 
 from vector_rosbot_manipulation.grasp_kinematics import (
     ArmGeometry,
+    ArmReachError,
+    GraspKinematicsError,
     JointSolution,
     SimpleObjectGeometry,
 )
@@ -24,6 +26,7 @@ from vector_rosbot_manipulation.manual_minimal_pick import (
     InsufficientLiftFailure,
     ManualMinimalPick,
     PlanningFailure,
+    ReachabilityFailure,
     TopMotionOption,
     base_clearance_candidates,
     contacting_target_fingers,
@@ -36,6 +39,7 @@ from vector_rosbot_manipulation.manual_minimal_pick import (
     model_gripper_pressure_target,
     effective_lift_requirement,
     planned_trajectory_seconds,
+    reach_or_planning_failure,
     table_approach_pose,
     with_allowed_collision_pair,
 )
@@ -1112,3 +1116,159 @@ def test_execution_timeout_never_undercuts_the_planned_motion():
 def test_execution_timeout_rejects_a_scale_below_one():
     with pytest.raises(ValueError, match="at least 1.0"):
         execution_timeout(30.0, 40.0, 0.5)
+
+
+class ReachRecoveryHarness:
+    """Exercise the back-off/re-approach loop without MoveIt or Nav2."""
+
+    _acquire_grasp_plan = ManualMinimalPick._acquire_grasp_plan
+    _base_clearance_options = ManualMinimalPick._base_clearance_options
+    _base_reposition_allowed = ManualMinimalPick._base_reposition_allowed
+
+    def __init__(self):
+        self.parameters = {
+            "grasp_reach_recovery_attempts": 2,
+            "grasp_reach_backoff_distance": 0.15,
+            "base_reposition_max_translation": 0.80,
+            "base_reposition_table_clearance": 0.50,
+            "base_reposition_min_table_clearance": 0.46,
+            "base_reposition_retry_step": 0.02,
+            "grasp_max_recovery_attempts": 3,
+            "base_reposition_enabled": True,
+        }
+        self.base_motion_allowed = True
+        self.repositions = []
+        self.backoffs = []
+        self.plans = 0
+        self.plan_errors = []
+        # Shadow the bound node method so the test can disable base motion.
+        self._base_reposition_allowed = lambda: self.base_motion_allowed
+
+    def get_parameter(self, name):
+        return SimpleNamespace(value=self.parameters[name])
+
+    def get_logger(self):
+        return SimpleNamespace(
+            info=lambda *args, **kwargs: None,
+            warning=lambda *args, **kwargs: None,
+        )
+
+    def _wait_for_named_target(self, catalog, resolved, geometry):
+        del catalog, resolved, geometry
+        return "target"
+
+    def _maybe_reposition_base(
+        self,
+        target,
+        catalog,
+        resolved,
+        geometry,
+        expanded,
+        folded,
+        clearance_override=None,
+    ):
+        del catalog, resolved, geometry, expanded, folded
+        self.repositions.append(clearance_override)
+        if clearance_override is None:
+            return "docked@preferred"
+        return f"docked@{clearance_override:.3f}"
+
+    def _plan_grasp_cycle(self, target, resolved, geometry, expanded, folded):
+        del resolved, geometry, expanded, folded
+        index = self.plans
+        self.plans += 1
+        if index < len(self.plan_errors) and self.plan_errors[index] is not None:
+            raise self.plan_errors[index]
+        return f"plan-for-{target}"
+
+    def _back_off_and_detect(
+        self, catalog, resolved, geometry, folded, distance
+    ):
+        del catalog, resolved, geometry, folded
+        self.backoffs.append(distance)
+        return "target-after-backoff"
+
+
+def test_out_of_reach_grasp_backs_off_then_docks_closer():
+    harness = ReachRecoveryHarness()
+    harness.plan_errors = [
+        ReachabilityFailure("target is outside horizontal arm reach")
+    ]
+
+    detected, plan = harness._acquire_grasp_plan(
+        None, None, None, None, None
+    )
+
+    assert harness.backoffs == [pytest.approx(0.15)]
+    # Configured preferred clearance first, the next closer step after backing off.
+    assert harness.repositions == [None, pytest.approx(0.48)]
+    assert detected == "docked@0.480"
+    assert plan == "plan-for-docked@0.480"
+
+
+def test_persistent_out_of_reach_reports_the_last_failure():
+    harness = ReachRecoveryHarness()
+    harness.plan_errors = [
+        ReachabilityFailure("outside"),
+        ReachabilityFailure("still outside"),
+        ReachabilityFailure("never reachable"),
+    ]
+
+    with pytest.raises(ReachabilityFailure, match="never reachable"):
+        harness._acquire_grasp_plan(None, None, None, None, None)
+
+    assert len(harness.backoffs) == 2
+    assert harness.plans == 3
+
+
+def test_collision_failure_is_not_retried_by_driving_the_base():
+    harness = ReachRecoveryHarness()
+    harness.plan_errors = [
+        PlanningFailure("MoveIt rejected every analytically valid pitch")
+    ]
+
+    with pytest.raises(PlanningFailure, match="MoveIt rejected") as info:
+        harness._acquire_grasp_plan(None, None, None, None, None)
+
+    assert not isinstance(info.value, ReachabilityFailure)
+    assert harness.backoffs == []
+    assert len(harness.repositions) == 1
+
+
+def test_backoff_distance_must_stay_below_the_reposition_limit():
+    harness = ReachRecoveryHarness()
+    harness.parameters["grasp_reach_backoff_distance"] = 0.90
+
+    with pytest.raises(
+        PlanningFailure, match="below base_reposition_max_translation"
+    ):
+        harness._acquire_grasp_plan(None, None, None, None, None)
+
+
+def test_plan_only_run_never_drives_the_base_for_reach_recovery():
+    """With docking disabled the reach failure is reported, not chased."""
+
+    harness = ReachRecoveryHarness()
+    harness.base_motion_allowed = False
+    harness.plan_errors = [
+        ReachabilityFailure("target is outside horizontal arm reach")
+    ]
+
+    with pytest.raises(ReachabilityFailure, match="outside horizontal arm reach"):
+        harness._acquire_grasp_plan(None, None, None, None, None)
+
+    assert harness.backoffs == []
+    assert harness.plans == 1
+
+
+def test_only_arm_reach_errors_are_classified_as_reachability_failures():
+    reach = reach_or_planning_failure(
+        ArmReachError("target is outside horizontal arm reach")
+    )
+    assert isinstance(reach, ReachabilityFailure)
+
+    other = reach_or_planning_failure(
+        GraspKinematicsError("maximum Cartesian step must be positive")
+    )
+    assert not isinstance(other, ReachabilityFailure)
+    assert isinstance(other, PlanningFailure)

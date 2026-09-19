@@ -134,7 +134,8 @@ mesh 在运行时读取原始 COLLADA POSITION、单位、scale 和 SDF 局部�
   返回逻辑与侧抓共用同一套分段竖直抬升代码。
 
 若物体超出桌面有效区、夹爪宽度不足、IK 不可达或 MoveIt 规划失败，仍会安全返回
-`无法完成规划`。
+`无法完成规划`；其中**只有**可达性不足会触发下面的底盘恢复，宽度不足、步长非法、
+MoveIt 碰撞等失败仍然直接报错，不会让底盘空跑。
 
 实际执行（`execute=true`）时，节点会在最后餐厅航点基础上按所选物体做一次局部
 底盘修正。它保持最后航点所在的同一桌边，只沿桌边对齐物体并朝向物体，不会绕到
@@ -153,6 +154,22 @@ mesh 在运行时读取原始 COLLADA POSITION、单位、scale 和 SDF 局部�
 padding）。每次失败都会记录是哪个净距位姿、因为什么原因被拒绝。注意更近的位姿
 必然需要更长的行驶距离，因此 `base_reposition_max_translation` 只在首选净距上
 检查：首选位姿一旦超出该上限，继续靠近只会更远。
+
+二次定位完成、重新读取 YOLO 之后，偶尔仍会报
+`无法完成规划：target is outside horizontal arm reach`：底盘实际停位与规划位姿
+有几个厘米偏差，重测到的目标就落到机械臂工作空间之外。此时节点做可达性恢复：
+
+1. 先沿当前朝向后退出 `grasp_reach_backoff_distance`（默认 `0.15 m`），重新获得
+   一段助跑距离（该值必须小于 `base_reposition_max_translation`）；
+2. 再用**更近一档**的桌沿净距重新靠近物体（同样受 `base_reposition_retry_step`
+   与 `base_reposition_min_table_clearance` 下限约束，不会突破安全净距）；
+3. 重新读取稳定 YOLO 目标并重做完整抓取预规划；仍失败则重复上述过程，最多
+   `grasp_reach_recovery_attempts`（默认 2）次，之后才按原错误报
+   `无法完成规划`。
+
+倒退与重新靠近都是正常 Nav2 目标（走全局规划与避障），机械臂保持 folded，移动后
+重建桌面并清空旧的检测样本。`execute=false`（`--plan-only`）或
+`base_reposition_enabled=false` 时该恢复不会驱动底盘，可达性失败直接上报。
 
 ### 顶抓姿态：40°~60° 侧上方接近
 

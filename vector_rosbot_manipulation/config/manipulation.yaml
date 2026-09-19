@@ -82,6 +82,14 @@ manual_minimal_pick:
     base_reposition_min_table_clearance: 0.46
     base_reposition_retry_step: 0.02
     grasp_max_recovery_attempts: 3
+    # 二次定位完成后，重新读取的 YOLO 目标偶尔仍落在机械臂可达范围之外
+    # （"target is outside horizontal arm reach"）：底盘实际停位与目标位姿有几
+    # 厘米偏差。此时先沿当前朝向后退出 grasp_reach_backoff_distance（重新获得
+    # 一段助跑距离），再用更近一档的桌沿净距重新靠近物体，最多重试
+    # grasp_reach_recovery_attempts 次，直到抓取规划成功；该距离必须小于
+    # base_reposition_max_translation。
+    grasp_reach_recovery_attempts: 2
+    grasp_reach_backoff_distance: 0.15
     base_reposition_max_translation: 0.80
     base_reposition_translation_tolerance: 0.05
     base_reposition_yaw_tolerance: 0.08726646259971647
