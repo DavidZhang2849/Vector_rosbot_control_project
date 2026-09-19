@@ -77,23 +77,31 @@ manual_minimal_pick:
     navigate_action: /navigate_to_pose
     base_reposition_frame: map
     base_reposition_table_clearance: 0.50
-    # 若首选位姿仍超出机械臂可达范围，逐次靠近桌边；0.46 m 是不可突破的
-    # 安全下限（高于当前 0.40 m robot_radius + 0.05 m padding）。
+    # 底盘只在抓取规划需要时才移动：先在原地规划，成功就直接抓取；原地规划失败
+    # 才做二次定位（用本净距）。若首选位姿仍超出机械臂可达范围，则逐次靠近桌边；
+    # 0.46 m 是不可突破的安全下限（高于当前 0.40 m robot_radius + 0.05 m padding）。
     base_reposition_min_table_clearance: 0.46
     base_reposition_retry_step: 0.02
     grasp_max_recovery_attempts: 3
-    # 二次定位完成后，重新读取的 YOLO 目标偶尔仍落在机械臂可达范围之外
+    # 二次定位后重新读取的 YOLO 目标偶尔仍落在机械臂可达范围之外
     # （"target is outside horizontal arm reach"）：底盘实际停位与目标位姿有几
     # 厘米偏差。此时先沿当前朝向后退出 grasp_reach_backoff_distance（重新获得
-    # 一段助跑距离），再用更近一档的桌沿净距重新靠近物体，最多重试
-    # grasp_reach_recovery_attempts 次，直到抓取规划成功；该距离必须小于
-    # base_reposition_max_translation。
+    # 一段助跑距离），再用更近一档的桌沿净距做三次定位，最多重试
+    # grasp_reach_recovery_attempts 次；该距离必须小于 base_reposition_max_translation。
+    # 二次定位后若不是可达性问题（如 MoveIt 碰撞），直接报错，不倒退。
     grasp_reach_recovery_attempts: 2
     grasp_reach_backoff_distance: 0.15
     base_reposition_max_translation: 0.80
     base_reposition_translation_tolerance: 0.05
     base_reposition_yaw_tolerance: 0.08726646259971647
+    # 目标偏轴超过该角度（20°）才在首次抓取规划前先做二次定位对齐：小角度偏轴
+    # 由 joint1 补偿即可，不值得为它移动底盘；超过后 front-surface 深度假设与
+    # 桌沿间距都会变差。偏轴未超阈值时先在原地规划，失败再走上面的恢复流程。
+    base_reposition_align_yaw_threshold: 0.3490658503988659
     base_reposition_timeout: 60.0
+    # 人为恢复命令（recover_to_dining_table）驱动回航点的超时；返回距离可能
+    # 比局部二次定位更远，所以单独给一个更宽松的上限。
+    recovery_navigate_timeout: 120.0
     require_base_stopped: true
     base_stop_linear_tolerance: 0.01
     base_stop_angular_tolerance: 0.02

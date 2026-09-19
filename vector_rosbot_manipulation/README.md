@@ -134,42 +134,47 @@ mesh 在运行时读取原始 COLLADA POSITION、单位、scale 和 SDF 局部�
   返回逻辑与侧抓共用同一套分段竖直抬升代码。
 
 若物体超出桌面有效区、夹爪宽度不足、IK 不可达或 MoveIt 规划失败，仍会安全返回
-`无法完成规划`；其中**只有**可达性不足会触发下面的底盘恢复，宽度不足、步长非法、
-MoveIt 碰撞等失败仍然直接报错，不会让底盘空跑。
+`无法完成规划`。
 
-实际执行（`execute=true`）时，节点会在最后餐厅航点基础上按所选物体做一次局部
-底盘修正。它保持最后航点所在的同一桌边，只沿桌边对齐物体并朝向物体，不会绕到
-另一侧破坏“物体正对机器人”的抓取假设。默认底盘中心始终位于桌面 footprint 外
-`0.50 m`；该值大于当前 Nav2 的 `robot_radius=0.40 m` 加
-`footprint_padding=0.05 m`，并限制最多移动 `0.80 m`。候选位姿先通过解析 IK 的
-完整接近/抬升检查；底盘导航时机械臂必须保持 folded，Nav2 成功且底盘停稳后才按
-新 TF 重建桌面并重新读取 YOLO。随后仍须通过 MoveIt 的 expanded、接近、抬升和
-折叠全路径预规划，因而底盘到位但 expanded 与桌面碰撞时不会执行机械臂动作。
-`--plan-only` 不移动底盘，只验证当前位置的抓取规划。
+**底盘只在抓取规划需要时才移动。** `execute=true` 时的顺序是：
 
-如果首选净距 `base_reposition_table_clearance` 的位姿超出机械臂可达范围，节点会
-按 `base_reposition_retry_step`（默认 `0.02 m`）最多尝试
-`grasp_max_recovery_attempts`（默认 3）次更靠近桌边的位姿，但绝不突破
-`base_reposition_min_table_clearance`（默认 `0.46 m`，仍高于机器人半径加
-padding）。每次失败都会记录是哪个净距位姿、因为什么原因被拒绝。注意更近的位姿
-必然需要更长的行驶距离，因此 `base_reposition_max_translation` 只在首选净距上
-检查：首选位姿一旦超出该上限，继续靠近只会更远。
+1. **偏轴超阈值 → 先对齐**。节点先算出物体对齐位姿并比较当前朝向的偏轴角；超过
+   `base_reposition_align_yaw_threshold`（默认 **20°**）时，先做一次对齐用二次定位，
+   再在原地规划。小角度偏轴由 joint1 补偿即可，不值得为它移动底盘；超过 20° 后
+   catalogue 的 front-surface 深度假设和桌沿间距都会明显变差。
+2. **原地规划**。偏轴未超阈值（或对齐后）在当前位置做完整抓取预规划；成功就直接
+   抓取，不再有额外底盘动作（日志会写明"原始位置即可完成抓取规划，直接抓取"）。
+3. **原地规划失败 → 底盘二次定位**（任何规划失败都算，包括可达性、MoveIt 碰撞、
+   关节限位等，因为这些都与底盘位姿相关）。定位保持最后航点所在的同一桌边，只沿
+   桌边对齐物体并朝向物体，不会绕到另一侧破坏"物体正对机器人"的抓取假设；底盘
+   中心位于桌面 footprint 外 `base_reposition_table_clearance`（默认 `0.50 m`，
+   大于 `robot_radius=0.40 m` 加 `footprint_padding=0.05 m`），且移动量受
+   `base_reposition_max_translation`（默认 `0.80 m`）限制。候选位姿先通过解析 IK
+   的完整接近/抬升检查；导航时机械臂保持 folded，Nav2 成功且底盘停稳后才按新 TF
+   重建桌面并重新读取 YOLO。
+4. **二次定位后仍因"可达性"失败 → 倒退 + 底盘三次定位**：先沿当前朝向后退出
+   `grasp_reach_backoff_distance`（默认 `0.15 m`，需小于
+   `base_reposition_max_translation`）重新获得助跑距离，再用**更近一档**的桌沿净距
+   重新靠近物体，重新读取稳定 YOLO 目标并重做规划；仍不可达则重复，最多
+   `grasp_reach_recovery_attempts`（默认 2）次，之后才报 `无法完成规划`。二次定位
+   后若失败原因**不是**可达性（例如 MoveIt 碰撞），则直接上报错误，不会继续倒退。
+   若第 1 步已经做过对齐，它就算作那次二次定位，此时可达性失败直接进入倒退+三次
+   定位，不会再对齐一次。
 
-二次定位完成、重新读取 YOLO 之后，偶尔仍会报
-`无法完成规划：target is outside horizontal arm reach`：底盘实际停位与规划位姿
-有几个厘米偏差，重测到的目标就落到机械臂工作空间之外。此时节点做可达性恢复：
+第 1 步的对齐判定只做几何计算，不驱动底盘；若连安全对齐位姿都算不出来（例如所有
+净距候选都不可达），会记录警告并退回"先在原地规划"，不会因此直接放弃抓取。
 
-1. 先沿当前朝向后退出 `grasp_reach_backoff_distance`（默认 `0.15 m`），重新获得
-   一段助跑距离（该值必须小于 `base_reposition_max_translation`）；
-2. 再用**更近一档**的桌沿净距重新靠近物体（同样受 `base_reposition_retry_step`
-   与 `base_reposition_min_table_clearance` 下限约束，不会突破安全净距）；
-3. 重新读取稳定 YOLO 目标并重做完整抓取预规划；仍失败则重复上述过程，最多
-   `grasp_reach_recovery_attempts`（默认 2）次，之后才按原错误报
-   `无法完成规划`。
+每一步都须通过 MoveIt 的 expanded、接近、抬升和折叠全路径预规划，因而底盘到位但
+expanded 与桌面碰撞时不会执行机械臂动作。净距在下探时按 `base_reposition_retry_step`
+（默认 `0.02 m`）逐级降低，绝不突破 `base_reposition_min_table_clearance`
+（默认 `0.46 m`，仍高于机器人半径加 padding）；每次拒绝都会记录是哪一档净距、
+因为什么原因。注意更近的位姿必然需要更长的行驶距离，因此
+`base_reposition_max_translation` 只在首选净距上检查：首选位姿一旦超出该上限，
+继续靠近只会更远。
 
 倒退与重新靠近都是正常 Nav2 目标（走全局规划与避障），机械臂保持 folded，移动后
 重建桌面并清空旧的检测样本。`execute=false`（`--plan-only`）或
-`base_reposition_enabled=false` 时该恢复不会驱动底盘，可达性失败直接上报。
+`base_reposition_enabled=false` 时不移动底盘，原地规划失败直接上报。
 
 ### 顶抓姿态：40°~60° 侧上方接近
 
@@ -195,6 +200,44 @@ padding）。每次失败都会记录是哪个净距位姿、因为什么原因�
 `top_gripper_forward_overhang*sin(pitch) + top_gripper_half_height*cos(pitch)`，并额外
 保留 `top_table_clearance`，避免倾斜夹爪在接近或起吊时刮碰桌面。直线接近步长沿用
 `cartesian_step`。
+
+### 人为恢复命令：折叠机械臂并退回 dining_table_approach
+
+抓取中途失败（例如二次定位后规划失败、或抓取被中断）后，底盘可能停在桌边某个非航点
+位姿。此时在终端执行：
+
+```bash
+ros2 run vector_rosbot_manipulation recover_to_dining_table
+```
+
+命令按固定顺序做两件事，然后停下等待下一步指令：
+
+1. **先把机械臂折叠回 `folded`**（`folded_joint_positions`）。底盘移动前机械臂必须
+   收拢，否则会带着伸出的手臂行驶。折叠在桌沿碰撞约束下规划并执行；若 MoveIt 场景
+   里末端仍附着物体，命令**拒绝折叠**并报错退出，避免抱着一件物品折进机身。
+2. **底盘返回 `dining_table_approach`**：读取 `vector_rosbot_mapping` 的
+   `regions.yaml`，用该航点记录的**完整位置与四元数**下发 `/navigate_to_pose`
+   （不是只按 yaw 重建），到位后确认底盘停稳。超时由 `recovery_navigate_timeout`
+   （默认 `120 s`）控制，比局部二次定位的 `base_reposition_timeout` 更宽松。
+
+完成后日志给出 `恢复完成：机械臂已 folded，底盘已回到 'dining_table_approach'，
+等待下一步指令。`，进程以退出码 0 结束；机器人保持在该位姿空闲，等你在终端下发下一条
+命令（例如重新执行 `pick_object`）。
+
+可用参数：
+
+| 参数 | 说明 |
+|---|---|
+| `--waypoint NAME` | 要返回的航点名，默认 `dining_table_approach` |
+| `--regions-file PATH` | 指定 regions 文件，默认 mapping 包的 `config/regions.yaml` |
+| `--hold` | 恢复完成后节点保持运行（空闲等待），而不是退出；Ctrl+C 结束 |
+| `--ros-args -p ...` | 透传给节点；实机加 `-p use_sim_time:=false -p odom_topic:=/odometry/filtered` |
+
+退出码：`0` 成功，`2` 规划/航点读取失败（航点不存在、未 `verified`、坐标非法等），
+`3` 执行失败（MoveIt 折叠失败、Nav2 未接受或未成功），`130` 被用户中断。
+命令会强制 `execute:=true`（折叠需要 MoveIt 执行），因此不适用于 `--plan-only`。
+它以 `manual_minimal_pick` 节点名运行并复用同一份 `manipulation.yaml`，请在抓取
+进程结束后再执行，避免两个同名节点的参数/话题混在一起。
 
 ### 加长机械臂与解析模型一致性
 

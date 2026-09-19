@@ -1137,12 +1137,16 @@ class ReachRecoveryHarness:
             "base_reposition_enabled": True,
         }
         self.base_motion_allowed = True
+        self.alignment_needed = False
         self.repositions = []
         self.backoffs = []
         self.plans = 0
         self.plan_errors = []
-        # Shadow the bound node method so the test can disable base motion.
+        # Shadow the bound node methods so the test drives both decisions.
         self._base_reposition_allowed = lambda: self.base_motion_allowed
+        self._alignment_needed = (
+            lambda target, resolved, geometry, expanded: self.alignment_needed
+        )
 
     def get_parameter(self, name):
         return SimpleNamespace(value=self.parameters[name])
@@ -1189,19 +1193,53 @@ class ReachRecoveryHarness:
         return "target-after-backoff"
 
 
-def test_out_of_reach_grasp_backs_off_then_docks_closer():
+def test_grasp_that_plans_in_place_never_moves_the_base():
+    """A grasp that plans at the original pose must not dock first."""
+
+    harness = ReachRecoveryHarness()
+
+    detected, plan = harness._acquire_grasp_plan(
+        None, None, None, None, None
+    )
+
+    assert harness.plans == 1
+    assert harness.repositions == []
+    assert harness.backoffs == []
+    assert detected == "target"
+    assert plan == "plan-for-target"
+
+
+def test_any_failure_at_the_original_pose_earns_the_secondary_docking():
     harness = ReachRecoveryHarness()
     harness.plan_errors = [
-        ReachabilityFailure("target is outside horizontal arm reach")
+        PlanningFailure("MoveIt rejected every analytically valid pitch")
     ]
 
     detected, plan = harness._acquire_grasp_plan(
         None, None, None, None, None
     )
 
-    assert harness.backoffs == [pytest.approx(0.15)]
-    # Configured preferred clearance first, the next closer step after backing off.
+    # Exactly one docking, using the configured preferred clearance.
+    assert harness.repositions == [None]
+    assert harness.backoffs == []
+    assert detected == "docked@preferred"
+    assert plan == "plan-for-docked@preferred"
+
+
+def test_reach_failure_after_docking_backs_off_then_docks_closer():
+    harness = ReachRecoveryHarness()
+    harness.plan_errors = [
+        ReachabilityFailure("target is outside horizontal arm reach"),
+        ReachabilityFailure("still outside horizontal arm reach"),
+    ]
+
+    detected, plan = harness._acquire_grasp_plan(
+        None, None, None, None, None
+    )
+
+    # Secondary docking, then back off and dock one clearance step closer.
     assert harness.repositions == [None, pytest.approx(0.48)]
+    assert harness.backoffs == [pytest.approx(0.15)]
     assert detected == "docked@0.480"
     assert plan == "plan-for-docked@0.480"
 
@@ -1209,30 +1247,38 @@ def test_out_of_reach_grasp_backs_off_then_docks_closer():
 def test_persistent_out_of_reach_reports_the_last_failure():
     harness = ReachRecoveryHarness()
     harness.plan_errors = [
-        ReachabilityFailure("outside"),
-        ReachabilityFailure("still outside"),
-        ReachabilityFailure("never reachable"),
+        ReachabilityFailure("original pose"),
+        ReachabilityFailure("after docking"),
+        ReachabilityFailure("after first recovery"),
+        ReachabilityFailure("after second recovery"),
     ]
 
-    with pytest.raises(ReachabilityFailure, match="never reachable"):
+    with pytest.raises(
+        ReachabilityFailure, match="after second recovery"
+    ):
         harness._acquire_grasp_plan(None, None, None, None, None)
 
+    # 4 plans: original pose, secondary docking, and two recoveries.
+    assert harness.plans == 4
     assert len(harness.backoffs) == 2
-    assert harness.plans == 3
+    assert harness.repositions == [None, pytest.approx(0.48), pytest.approx(0.46)]
 
 
-def test_collision_failure_is_not_retried_by_driving_the_base():
+def test_only_a_reach_failure_after_docking_triggers_a_third_docking():
     harness = ReachRecoveryHarness()
     harness.plan_errors = [
-        PlanningFailure("MoveIt rejected every analytically valid pitch")
+        ReachabilityFailure("target is outside horizontal arm reach"),
+        PlanningFailure("MoveIt rejected every analytically valid pitch"),
     ]
 
     with pytest.raises(PlanningFailure, match="MoveIt rejected") as info:
         harness._acquire_grasp_plan(None, None, None, None, None)
 
     assert not isinstance(info.value, ReachabilityFailure)
+    # The secondary docking happened, but no back-off was driven for a
+    # collision failure.
+    assert harness.repositions == [None]
     assert harness.backoffs == []
-    assert len(harness.repositions) == 1
 
 
 def test_backoff_distance_must_stay_below_the_reposition_limit():
@@ -1272,3 +1318,111 @@ def test_only_arm_reach_errors_are_classified_as_reachability_failures():
     )
     assert not isinstance(other, ReachabilityFailure)
     assert isinstance(other, PlanningFailure)
+
+
+class AlignmentHarness:
+    """Exercise the pre-plan alignment decision without TF or MoveIt."""
+
+    _alignment_needed = ManualMinimalPick._alignment_needed
+
+    def __init__(self):
+        self.parameters = {
+            "base_reposition_align_yaw_threshold": math.radians(20.0),
+            "base_reposition_enabled": True,
+        }
+        self.base_motion_allowed = True
+        self.yaw_change = 0.0
+        self.approach_error = None
+        self.messages = []
+        self._base_reposition_allowed = lambda: self.base_motion_allowed
+
+    def get_parameter(self, name):
+        return SimpleNamespace(value=self.parameters[name])
+
+    def get_logger(self):
+        return SimpleNamespace(
+            info=self.messages.append, warning=self.messages.append
+        )
+
+    def _object_aligned_approach(
+        self, target, resolved, geometry, expanded, clearance_override=None
+    ):
+        del target, resolved, geometry, expanded, clearance_override
+        if self.approach_error is not None:
+            raise self.approach_error
+        return "map", SimpleNamespace(), self.yaw_change
+
+
+def test_small_off_axis_deviation_plans_in_place():
+    harness = AlignmentHarness()
+    harness.yaw_change = math.radians(10.0)
+
+    assert harness._alignment_needed(None, None, None, None) is False
+    assert any("未超过对齐阈值" in message for message in harness.messages)
+
+
+def test_off_axis_deviation_at_the_threshold_still_plans_in_place():
+    harness = AlignmentHarness()
+    harness.yaw_change = math.radians(20.0)
+
+    assert harness._alignment_needed(None, None, None, None) is False
+
+
+def test_large_off_axis_deviation_aligns_before_planning():
+    harness = AlignmentHarness()
+    harness.yaw_change = math.radians(30.0)
+
+    assert harness._alignment_needed(None, None, None, None) is True
+    assert any("先做底盘二次定位对齐" in message for message in harness.messages)
+
+
+def test_unreachable_docking_pose_does_not_block_in_place_planning():
+    harness = AlignmentHarness()
+    harness.approach_error = ReachabilityFailure(
+        "no safe base approach is inside the arm workspace"
+    )
+
+    assert harness._alignment_needed(None, None, None, None) is False
+    assert any("先在原地尝试抓取规划" in message for message in harness.messages)
+
+
+def test_disabled_docking_never_aligns_before_planning():
+    harness = AlignmentHarness()
+    harness.base_motion_allowed = False
+    harness.yaw_change = math.radians(80.0)
+
+    assert harness._alignment_needed(None, None, None, None) is False
+
+
+def test_off_axis_target_docks_before_the_first_plan():
+    harness = ReachRecoveryHarness()
+    harness.alignment_needed = True
+
+    detected, plan = harness._acquire_grasp_plan(
+        None, None, None, None, None
+    )
+
+    assert harness.plans == 1
+    assert harness.repositions == [None]
+    assert harness.backoffs == []
+    assert plan == "plan-for-docked@preferred"
+
+
+def test_off_axis_alignment_then_reach_failure_still_backs_off():
+    """Alignment counts as the secondary docking, so only recovery is left."""
+
+    harness = ReachRecoveryHarness()
+    harness.alignment_needed = True
+    harness.plan_errors = [
+        ReachabilityFailure("still outside horizontal arm reach"),
+        None,
+    ]
+
+    detected, plan = harness._acquire_grasp_plan(
+        None, None, None, None, None
+    )
+
+    assert harness.backoffs == [pytest.approx(0.15)]
+    assert harness.repositions == [None, pytest.approx(0.48)]
+    assert detected == "docked@0.480"
+    assert plan == "plan-for-docked@0.480"

@@ -440,6 +440,28 @@ def reach_or_planning_failure(error: GraspKinematicsError) -> PlanningFailure:
     return PlanningFailure(str(error))
 
 
+def waypoint_goal(
+    frame_id: str, position: Sequence[float], orientation: Sequence[float]
+) -> NavigateToPose.Goal:
+    """Build the NavigateToPose goal for one recorded waypoint pose.
+
+    The exact recorded orientation is used, so a recovered pose matches what
+    the waypoint route would have commanded.
+    """
+
+    goal = NavigateToPose.Goal()
+    goal.pose = PoseStamped()
+    goal.pose.header.frame_id = frame_id
+    goal.pose.pose.position.x = float(position[0])
+    goal.pose.pose.position.y = float(position[1])
+    goal.pose.pose.position.z = float(position[2])
+    goal.pose.pose.orientation.x = float(orientation[0])
+    goal.pose.pose.orientation.y = float(orientation[1])
+    goal.pose.pose.orientation.z = float(orientation[2])
+    goal.pose.pose.orientation.w = float(orientation[3])
+    return goal
+
+
 def gazebo_collision_matches_model(collision_name: str, model_name: str) -> bool:
     """Match a scoped Gazebo collision to one canonical model instance."""
 
@@ -817,7 +839,15 @@ class ManualMinimalPick(Node):
             "base_reposition_max_translation": 0.80,
             "base_reposition_translation_tolerance": 0.05,
             "base_reposition_yaw_tolerance": math.radians(5.0),
+            # 20 deg off the base axis.  A smaller oblique view is handled by
+            # joint1 and must not cost a base move; beyond this the catalogue's
+            # front-surface assumption and the table-edge clearance degrade, so
+            # the aligning secondary positioning runs before the first plan.
+            "base_reposition_align_yaw_threshold": math.radians(20.0),
             "base_reposition_timeout": 60.0,
+            # Manual recovery drives back to a recorded waypoint, which can be
+            # farther away than a local docking pose.
+            "recovery_navigate_timeout": 120.0,
             "require_base_stopped": True,
             "base_stop_linear_tolerance": 0.01,
             "base_stop_angular_tolerance": 0.02,
@@ -1305,28 +1335,35 @@ class ManualMinimalPick(Node):
         goal.pose.pose.position.y = approach.y
         goal.pose.pose.orientation.z = math.sin(approach.yaw / 2.0)
         goal.pose.pose.orientation.w = math.cos(approach.yaw / 2.0)
-        timeout = float(self.get_parameter("base_reposition_timeout").value)
+        self._execute_navigation_goal(goal, "base reposition", "base_reposition_timeout")
+
+    def _execute_navigation_goal(
+        self, goal: NavigateToPose.Goal, context: str, timeout_parameter: str
+    ) -> None:
+        """Send one NavigateToPose goal and require a successful result."""
+
+        timeout = float(self.get_parameter(timeout_parameter).value)
         if timeout <= 0.0:
-            raise PlanningFailure("base_reposition_timeout must be positive")
+            raise PlanningFailure(f"{timeout_parameter} must be positive")
         try:
             handle = self._wait_future(
                 self.navigate_client.send_goal_async(goal),
                 timeout,
-                "send base reposition goal",
+                f"send {context} goal",
             )
             if not handle.accepted:
-                raise PlanningFailure("Nav2 rejected the base reposition goal")
+                raise PlanningFailure(f"Nav2 rejected the {context} goal")
             result_future = handle.get_result_async()
             try:
                 wrapped = self._wait_future(
-                    result_future, timeout, "execute base reposition"
+                    result_future, timeout, f"execute {context}"
                 )
             except PlanningFailure:
                 try:
                     self._wait_future(
                         handle.cancel_goal_async(),
                         min(2.0, timeout),
-                        "cancel timed-out base reposition",
+                        f"cancel timed-out {context}",
                     )
                 except PlanningFailure as cancel_error:
                     self.get_logger().warning(
@@ -1337,9 +1374,84 @@ class ManualMinimalPick(Node):
             raise ExecutionFailure(str(error)) from error
         if wrapped.status != GoalStatus.STATUS_SUCCEEDED:
             raise ExecutionFailure(
-                "Nav2 base reposition failed with action status "
-                f"{wrapped.status}"
+                f"Nav2 {context} failed with action status {wrapped.status}"
             )
+
+    def recover_to_waypoint(
+        self,
+        frame_id: str,
+        position: Sequence[float],
+        orientation: Sequence[float],
+        name: str = "",
+    ) -> None:
+        """Manual recovery: fold the arm, then drive back to a recorded waypoint.
+
+        The arm must be folded before the base moves, and the base returns to
+        the last grasp waypoint so the next command starts from a known pose.
+        A scene object still attached to the end effector aborts the recovery
+        instead of folding a held payload into the robot.
+        """
+
+        if not self.execute_enabled:
+            raise PlanningFailure(
+                "manual recovery needs execute:=true so the arm can fold"
+            )
+        self._wait_for_interfaces()
+        self._wait_for_stopped_base()
+        self._wait_for_current_joints()
+        self._wait_for_gripper_joint()
+        self._fold_arm_for_recovery()
+        label = name or "recovery waypoint"
+        self.get_logger().info(
+            f"机械臂已 folded，底盘开始返回 {label}：frame={frame_id}, "
+            f"x={float(position[0]):.3f}, y={float(position[1]):.3f}。"
+        )
+        goal = waypoint_goal(frame_id, position, orientation)
+        goal.pose.header.stamp = self.get_clock().now().to_msg()
+        self._execute_navigation_goal(
+            goal, f"recovery to {label}", "recovery_navigate_timeout"
+        )
+        self._wait_for_stopped_base()
+        self.get_logger().info(
+            f"底盘已回到 {label} 并停稳；恢复流程结束。"
+        )
+
+    def _fold_arm_for_recovery(self) -> None:
+        """Restore the folded carry pose without folding a held object."""
+
+        if self._attached_scene_objects():
+            raise ExecutionFailure(
+                "恢复中止：MoveIt 场景显示末端仍附着物体；"
+                "请先手动释放物体或清空场景后再执行恢复命令。"
+            )
+        folded = self._configured_joint_pose("folded_joint_positions")
+        current = JointSolution(*self._wait_for_current_joints())
+        if self._joint_pose_reached(current, folded):
+            self.get_logger().info("机械臂已经处于 folded 状态，无需折叠。")
+            self._fold_completed = True
+            return
+        self.get_logger().info("恢复命令：先把机械臂折叠到 folded 位姿。")
+        self._table = self._table_collision()
+        self._add_table()
+        try:
+            plan = self._plan("fold_recovery", folded, current)
+            self._arm_motion_started = True
+            self._execute_plans([plan])
+        finally:
+            self._remove_table()
+        self._fold_completed = True
+
+    def _attached_scene_objects(self) -> bool:
+        """True when the MoveIt scene still attaches an object to the robot."""
+
+        request = GetPlanningScene.Request()
+        request.components.components = PlanningSceneComponents.ROBOT_STATE
+        response = self._wait_future(
+            self.get_scene_client.call_async(request),
+            float(self.get_parameter("stage_timeout").value),
+            "read attached objects for recovery",
+        )
+        return bool(response.scene.robot_state.attached_collision_objects)
 
     def _base_reposition_allowed(self) -> bool:
         """True when the docking pose may actually drive the base."""
@@ -1348,18 +1460,20 @@ class ManualMinimalPick(Node):
             self.get_parameter("base_reposition_enabled").value
         )
 
-    def _maybe_reposition_base(
+    def _object_aligned_approach(
         self,
         detected_target: DetectedTarget,
-        catalog,
         resolved,
         geometry,
         expanded: JointSolution,
-        folded: JointSolution,
         clearance_override: float | None = None,
-    ) -> DetectedTarget:
-        if not self._base_reposition_allowed():
-            return detected_target
+    ) -> tuple[str, BaseApproachPose, float]:
+        """Compute the object-aligned docking pose without driving anywhere.
+
+        Returns the frame, the safe docking pose and how far the base must yaw
+        to face the object, so callers can decide whether aligning is worth a
+        base move before committing to one.
+        """
 
         frame_id = str(
             self.get_parameter("base_reposition_frame").value
@@ -1389,18 +1503,10 @@ class ManualMinimalPick(Node):
         maximum_translation = float(
             self.get_parameter("base_reposition_max_translation").value
         )
-        translation_tolerance = float(
-            self.get_parameter("base_reposition_translation_tolerance").value
-        )
-        yaw_tolerance = float(
-            self.get_parameter("base_reposition_yaw_tolerance").value
-        )
-        if (
-            maximum_translation <= 0.0
-            or translation_tolerance < 0.0
-            or yaw_tolerance < 0.0
-        ):
-            raise PlanningFailure("invalid base reposition safety parameters")
+        if maximum_translation <= 0.0:
+            raise PlanningFailure(
+                "base_reposition_max_translation must be positive"
+            )
         try:
             clearance_options = base_clearance_candidates(
                 clearance, minimum_clearance, retry_step, maximum_retries
@@ -1469,7 +1575,8 @@ class ManualMinimalPick(Node):
         yaw_change = abs(_wrapped_angle(approach.yaw - base_yaw))
         self.get_logger().info(
             "目标物体对应的安全底盘位姿：frame=%s, x=%.3f, y=%.3f, "
-            "yaw=%.1f°, 当前桌边=%s, 桌沿净距=%.3f m, 物体距离=%.3f m。"
+            "yaw=%.1f°, 当前桌边=%s, 桌沿净距=%.3f m, 物体距离=%.3f m，"
+            "偏轴=%.1f°。"
             % (
                 frame_id,
                 approach.x,
@@ -1478,7 +1585,84 @@ class ManualMinimalPick(Node):
                 approach.table_side,
                 approach.table_clearance,
                 approach.object_distance,
+                math.degrees(yaw_change),
             )
+        )
+        return frame_id, approach, yaw_change
+
+    def _alignment_needed(
+        self,
+        detected_target: DetectedTarget,
+        resolved,
+        geometry,
+        expanded: JointSolution,
+    ) -> bool:
+        """Decide whether to dock before the first grasp plan.
+
+        The catalogue's front-surface depth correction assumes the object faces
+        the robot, and an oblique approach also sweeps the wrist closer to the
+        table edge.  A small off-axis view is harmless and must not cost a base
+        move; only a deviation beyond ``base_reposition_align_yaw_threshold``
+        earns the aligning secondary positioning.
+        """
+
+        if not self._base_reposition_allowed():
+            return False
+        threshold = float(
+            self.get_parameter("base_reposition_align_yaw_threshold").value
+        )
+        if threshold <= 0.0:
+            raise PlanningFailure(
+                "base_reposition_align_yaw_threshold must be positive"
+            )
+        try:
+            unused_frame, unused_approach, yaw_change = (
+                self._object_aligned_approach(
+                    detected_target, resolved, geometry, expanded
+                )
+            )
+        except PlanningFailure as error:
+            # An unreachable docking pose is no reason to refuse an in-place
+            # grasp; plan where the robot stands and let a failure decide.
+            self.get_logger().warning(
+                f"无法评估底盘对齐位姿（{error}）；先在原地尝试抓取规划。"
+            )
+            return False
+        if yaw_change <= threshold:
+            self.get_logger().info(
+                f"目标偏轴 {math.degrees(yaw_change):.1f}°，未超过对齐阈值 "
+                f"{math.degrees(threshold):.1f}°；先在原地尝试抓取规划。"
+            )
+            return False
+        self.get_logger().warning(
+            f"目标偏轴 {math.degrees(yaw_change):.1f}°，超过对齐阈值 "
+            f"{math.degrees(threshold):.1f}°；先做底盘二次定位对齐，再规划抓取。"
+        )
+        return True
+
+    def _maybe_reposition_base(
+        self,
+        detected_target: DetectedTarget,
+        catalog,
+        resolved,
+        geometry,
+        expanded: JointSolution,
+        folded: JointSolution,
+        clearance_override: float | None = None,
+    ) -> DetectedTarget:
+        if not self._base_reposition_allowed():
+            return detected_target
+
+        translation_tolerance = float(
+            self.get_parameter("base_reposition_translation_tolerance").value
+        )
+        yaw_tolerance = float(
+            self.get_parameter("base_reposition_yaw_tolerance").value
+        )
+        if translation_tolerance < 0.0 or yaw_tolerance < 0.0:
+            raise PlanningFailure("invalid base reposition safety parameters")
+        frame_id, approach, yaw_change = self._object_aligned_approach(
+            detected_target, resolved, geometry, expanded, clearance_override
         )
         if (
             approach.translation <= translation_tolerance
@@ -3103,14 +3287,25 @@ class ManualMinimalPick(Node):
         expanded: JointSolution,
         folded: JointSolution,
     ) -> tuple[DetectedTarget, GraspPlan]:
-        """Dock, plan and, when out of reach, back off and dock again.
+        """Plan the grasp, moving the base only when planning demands it.
 
-        The docking can stop a few centimetres away from the commanded
-        object-aligned pose, so the refreshed target may still fall outside the
-        arm workspace even though the planned pose validated.  Each recovery
-        drives straight back for a fresh run-up and then approaches the object
-        again with the next closer docking clearance, until the plan succeeds or
-        the attempt budget is spent.
+        The robot first tries to grasp exactly where it already stands, so a
+        grasp that plans in place never moves the base.  The sequence is:
+
+        ``phase 0``
+            plan at the original pose; any planning failure here earns the
+            object-aligned docking (二次定位);
+        ``phase 1``
+            plan at the docked pose; only a *reachability* failure here earns
+            the back-off and closer re-dock (三次定位);
+        ``phase 2+``
+            plan again after each back-off/re-dock, until the budget from
+            ``grasp_reach_recovery_attempts`` is spent.
+
+        Docking can stop a few centimetres away from the commanded pose, so the
+        refreshed target may still be out of reach even though the planned pose
+        validated; backing off restores a run-up and the next clearance step
+        docks closer to the object.
         """
 
         attempts = int(
@@ -3132,14 +3327,16 @@ class ManualMinimalPick(Node):
                 "base_reposition_max_translation"
             )
         clearance_options = self._base_clearance_options()
+        can_dock = self._base_reposition_allowed()
 
         detected_target = self._wait_for_named_target(
             catalog, resolved, geometry
         )
-        for attempt in range(attempts + 1):
-            clearance = clearance_options[
-                min(attempt, len(clearance_options) - 1)
-            ]
+        aligned = False
+        if self._alignment_needed(
+            detected_target, resolved, geometry, expanded
+        ):
+            # Off-axis beyond the threshold: align first, then plan.
             detected_target = self._maybe_reposition_base(
                 detected_target,
                 catalog,
@@ -3147,30 +3344,79 @@ class ManualMinimalPick(Node):
                 geometry,
                 expanded,
                 folded,
-                # The first attempt uses the configured preferred clearance.
-                clearance_override=None if attempt == 0 else clearance,
             )
+            aligned = True
+        recoveries = 0
+        while True:
             try:
                 plan = self._plan_grasp_cycle(
                     detected_target, resolved, geometry, expanded, folded
                 )
             except ReachabilityFailure as error:
-                if attempt >= attempts or not self._base_reposition_allowed():
-                    # Plan-only runs and disabled docking must never drive the
-                    # base, so the reach failure is reported as it stands.
+                if not can_dock:
+                    # Plan-only runs and disabled docking must report the
+                    # reach failure instead of driving the base.
                     raise
+                if not aligned:
+                    self.get_logger().warning(
+                        f"原始位置抓取规划失败（{error}）；开始底盘二次定位。"
+                    )
+                    detected_target = self._maybe_reposition_base(
+                        detected_target,
+                        catalog,
+                        resolved,
+                        geometry,
+                        expanded,
+                        folded,
+                    )
+                    aligned = True
+                    continue
+                if recoveries >= attempts:
+                    raise
+                recoveries += 1
+                clearance = clearance_options[
+                    min(recoveries, len(clearance_options) - 1)
+                ]
                 self.get_logger().warning(
-                    f"抓取规划失败（{error}）；开始第 {attempt + 1}/{attempts} "
-                    f"次可达性恢复：先倒退 {backoff:.2f} m 重新起跑，再以桌沿净距 "
-                    f"{clearance_options[min(attempt + 1, len(clearance_options) - 1)]:.3f} "
-                    "m 靠近物体。"
+                    f"二次定位后仍不可达（{error}）；第 {recoveries}/{attempts} 次"
+                    f"倒退 {backoff:.2f} m 重新起跑，再做底盘三次定位"
+                    f"（桌沿净距 {clearance:.3f} m）。"
                 )
                 detected_target = self._back_off_and_detect(
                     catalog, resolved, geometry, folded, backoff
                 )
+                detected_target = self._maybe_reposition_base(
+                    detected_target,
+                    catalog,
+                    resolved,
+                    geometry,
+                    expanded,
+                    folded,
+                    clearance_override=clearance,
+                )
+            except PlanningFailure:
+                if not can_dock or aligned:
+                    # Only the failure at the original pose earns a docking;
+                    # afterwards the error is reported instead of driving on.
+                    raise
+                self.get_logger().warning(
+                    "原始位置抓取规划失败；开始底盘二次定位后重试。"
+                )
+                detected_target = self._maybe_reposition_base(
+                    detected_target,
+                    catalog,
+                    resolved,
+                    geometry,
+                    expanded,
+                    folded,
+                )
+                aligned = True
             else:
+                if not aligned:
+                    self.get_logger().info(
+                        "原始位置即可完成抓取规划，直接抓取，不做底盘二次定位。"
+                    )
                 return detected_target, plan
-        raise PlanningFailure("unreachable grasp recovery state")
 
     def _base_clearance_options(self) -> list[float]:
         try:
